@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "collector-hub"
+version = "0.1.0"
+description = "Dual-node (Windows CN + Mac mini INTL) unified content collector orchestrator, telemetry aggregator, and catalog indexer."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+collector-hub = "hub.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

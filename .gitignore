@@ -1,0 +1,29 @@
+# 本机私有配置与密钥（绝不入库）
+registry/node.local.yaml
+registry/node.local.json
+*.local.yaml
+*.local.json
+.env
+.env.*
+secrets.env
+
+# Python 与各采集器独立虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+collectors/**/.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# 本机运行态、锁与日志
+.state/
+*.lock
+*.log
+
+# 系统杂项
+.DS_Store
+Thumbs.db

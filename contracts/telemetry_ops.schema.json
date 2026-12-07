@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://collector-hub.local/contracts/telemetry_ops.schema.json",
+  "title": "collector-hub Ops Telemetry & Snapshot Schemas (ops/v1)",
+  "description": "定义运维监控底座（ops/）下的四类结构：运行流水 run_record、节点环境快照 node_profile、脱敏报错包 error_bundle、全局汇总快照 latest_status。",
+  "$defs": {
+    "node_id": {
+      "type": "string",
+      "enum": ["win-cn", "mac-intl"]
+    },
+    "status_enum": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "no_change",
+        "auth_required",
+        "env_unavailable",
+        "lock_busy",
+        "rate_limited",
+        "blocked",
+        "partial",
+        "invalid",
+        "state_corrupted",
+        "persist_failed",
+        "provider_error",
+        "skipped"
+      ]
+    },
+    "health_light": {
+      "type": "string",
+      "enum": ["green", "yellow", "red", "planned"]
+    },
+    "run_record": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "run_id",
+        "node_id",
+        "platform",
+        "region",
+        "action",
+        "started_at",
+        "finished_at",
+        "duration_sec",
+        "status",
+        "exit_code",
+        "metrics"
+      ],
+      "properties": {
+        "schema_version": { "const": "ops-run/v1" },
+        "run_id": { "type": "string", "minLength": 1 },
+        "node_id": { "$ref": "#/$defs/node_id" },
+        "platform": { "type": "string", "minLength": 1 },
+        "region": { "type": "string", "enum": ["cn", "intl"] },
+        "action": { "type": "string", "enum": ["doctor", "auth", "sync", "report", "vpn_gate"] },
+        "started_at": { "type": "string", "format": "date-time" },
+        "finished_at": { "type": "string", "format": "date-time" },
+        "duration_sec": { "type": "number", "minimum": 0 },
+        "status": { "$ref": "#/$defs/status_enum" },
+        "exit_code": { "type": "integer", "minimum": 0 },
+        "message": { "type": "string" },
+        "retry_at": { "type": ["string", "null"] },
+        "action_required": { "type": ["string", "null"] },
+        "error_bundle_rel_path": { "type": ["string", "null"] },
+        "metrics": {
+          "type": "object",
+          "properties": {
+            "fetched_new": { "type": "integer", "minimum": 0 },
+            "updated": { "type": "integer", "minimum": 0 },
+            "skipped": { "type": "integer", "minimum": 0 },
+            "failed": { "type": "integer", "minimum": 0 },
+            "pending_queue": { "type": "integer", "minimum": 0 },
+            "dead_letter": { "type": "integer", "minimum": 0 },
+            "total_archived": { "type": "integer", "minimum": 0 },
+            "quota_used": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        }
+      }
+    },
+    "node_profile": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "node_id",
+        "updated_at",
+        "os_platform",
+        "python_version",
+        "git_branch",
+        "git_commit",
+        "deliverable_root_writable",
+        "collectors"
+      ],
+      "properties": {
+        "schema_version": { "const": "node-profile/v1" },
+        "node_id": { "$ref": "#/$defs/node_id" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "os_platform": { "type": "string" },
+        "python_version": { "type": "string" },
+        "git_branch": { "type": "string" },
+        "git_commit": { "type": "string" },
+        "git_tag": { "type": ["string", "null"] },
+        "deliverable_root_writable": { "type": "boolean" },
+        "vpn_gate_last": { "type": ["object", "null"] },
+        "collectors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "source_found": { "type": "boolean" },
+              "venv_found": { "type": "boolean" },
+              "deliverable_dir_exists": { "type": "boolean" },
+              "last_doctor_status": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "error_bundle": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "run_id",
+        "node_id",
+        "platform",
+        "captured_at",
+        "exit_code",
+        "status",
+        "stderr_redacted"
+      ],
+      "properties": {
+        "schema_version": { "const": "error-bundle/v1" },
+        "run_id": { "type": "string" },
+        "node_id": { "$ref": "#/$defs/node_id" },
+        "platform": { "type": "string" },
+        "captured_at": { "type": "string", "format": "date-time" },
+        "git_commit": { "type": "string" },
+        "exit_code": { "type": "integer" },
+        "status": { "$ref": "#/$defs/status_enum" },
+        "command_redacted": { "type": "array", "items": { "type": "string" } },
+        "stdout_excerpt_redacted": { "type": "string" },
+        "stderr_redacted": { "type": "string" }
+      }
+    },
+    "latest_status": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "generated_at",
+        "overall_health",
+        "nodes",
+        "platforms",
+        "action_required_items",
+        "catalog_summary"
+      ],
+      "properties": {
+        "schema_version": { "const": "latest-status/v1" },
+        "generated_at": { "type": "string", "format": "date-time" },
+        "overall_health": { "$ref": "#/$defs/health_light" },
+        "nodes": { "type": "object" },
+        "platforms": { "type": "object" },
+        "action_required_items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["node_id", "platform", "severity", "reason"],
+            "properties": {
+              "node_id": { "type": "string" },
+              "platform": { "type": "string" },
+              "severity": { "type": "string", "enum": ["red", "yellow"] },
+              "reason": { "type": "string" },
+              "error_bundle_rel_path": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "catalog_summary": {
+          "type": "object",
+          "properties": {
+            "total_items": { "type": "integer", "minimum": 0 },
+            "by_platform": { "type": "object" },
+            "by_media_type": { "type": "object" },
+            "with_transcript": { "type": "integer", "minimum": 0 },
+            "with_summary": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

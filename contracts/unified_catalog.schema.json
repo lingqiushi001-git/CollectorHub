@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://collector-hub.local/contracts/unified_catalog.schema.json",
+  "title": "collector-hub Unified Content Catalog Item (catalog/v1)",
+  "description": "交付物内容资产底座（catalog/unified_catalog.jsonl）单条记录标准。所有文件路径必须为相对于 deliverable_root 的正斜杠相对路径，绝不含本机绝对路径。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "uid",
+    "platform",
+    "region",
+    "title",
+    "media_type",
+    "collected_at",
+    "assets",
+    "completeness"
+  ],
+  "properties": {
+    "schema_version": { "const": "catalog-item/v1" },
+    "uid": {
+      "type": "string",
+      "description": "全局唯一标识，格式：<platform>:<source_id_or_hash>",
+      "minLength": 3
+    },
+    "platform": {
+      "type": "string",
+      "enum": ["wechat", "zhihu", "xhs", "douyin", "channels", "youtube", "x", "quora", "instagram", "tiktok"]
+    },
+    "region": {
+      "type": "string",
+      "enum": ["cn", "intl"]
+    },
+    "title": { "type": "string", "minLength": 1 },
+    "author": { "type": "string" },
+    "source_url": { "type": ["string", "null"] },
+    "media_type": {
+      "type": "string",
+      "enum": ["article", "image_post", "short_video", "long_video", "qa", "tweet", "other"]
+    },
+    "published_at": { "type": ["string", "null"] },
+    "collected_at": { "type": "string" },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "assets": {
+      "type": "object",
+      "description": "相对于 deliverable_root（90-自动运行）的正斜杠相对路径",
+      "properties": {
+        "markdown": { "type": ["string", "null"] },
+        "summary": { "type": ["string", "null"] },
+        "transcript": { "type": ["string", "null"] },
+        "cover": { "type": ["string", "null"] },
+        "media": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "completeness": {
+      "type": "object",
+      "required": ["has_fulltext", "has_transcript", "has_summary"],
+      "properties": {
+        "has_fulltext": { "type": "boolean" },
+        "has_transcript": { "type": "boolean" },
+        "has_summary": { "type": "boolean" },
+        "word_count": { "type": "integer", "minimum": 0 },
+        "duration_sec": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    }
+  }
+}

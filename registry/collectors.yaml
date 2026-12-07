@@ -1,0 +1,169 @@
+# 10 平台采集器总注册表（零绝对路径硬编码）
+# 所有 source_rel_path 均相对于本仓库根（repo_root），deliverable_rel_path 均相对于 deliverable_root
+schema_version: "registry/v1"
+
+nodes:
+  win-cn:
+    display_name: "Windows 国内节点"
+    region: "cn"
+    vpn_gate_required: false
+    idempotent_daily_lock: true
+    inter_task_jitter_sec: [10, 25]
+    default_schedule_hint: "09:30"
+    heartbeat_stale_hours: 48
+
+  mac-intl:
+    display_name: "Mac mini 海外节点 (全局 TUN)"
+    region: "intl"
+    vpn_gate_required: true
+    idempotent_daily_lock: false
+    inter_task_jitter_sec: [30, 90]
+    default_schedule_hint: "06:00"
+    heartbeat_stale_hours: 36
+
+collectors:
+  # ==================== 国内 5 平台（仅 win-cn 写入）====================
+  - id: "wechat"
+    display_name: "微信公众号"
+    node: "win-cn"
+    region: "cn"
+    order: 10
+    enabled: true
+    status: "active"
+    adapter: "wechat"
+    source_rel_path: "collectors/cn/wechat"
+    fallback_rel_path: "../wechat-collector"
+    deliverable_rel_path: "01-采集产物/公众号"
+    timeout_sec: 600
+    execution_mode: "auto"
+    notes: "纯标准库 RSS/Atom 采集，保留 公众号收藏记录.md / assets/ / 文章类/"
+
+  - id: "zhihu"
+    display_name: "知乎"
+    node: "win-cn"
+    region: "cn"
+    order: 20
+    enabled: true
+    status: "active"
+    adapter: "zhihu"
+    source_rel_path: "collectors/cn/zhihu"
+    fallback_rel_path: "../zhihu-collector"
+    deliverable_rel_path: "01-采集产物/知乎"
+    timeout_sec: 900
+    execution_mode: "auto"
+    sync_max_items: 30
+    notes: "开放平台枚举 + 独立浏览器抓取，保留 知乎收藏记录.md / 图文类/ / 视频类/ / 链接表格/"
+
+  - id: "xhs"
+    display_name: "小红书"
+    node: "win-cn"
+    region: "cn"
+    order: 30
+    enabled: true
+    status: "active"
+    adapter: "xhs"
+    source_rel_path: "collectors/cn/xhs"
+    fallback_rel_path: "../xhs-collector"
+    deliverable_rel_path: "01-采集产物/小红书"
+    timeout_sec: 1800
+    execution_mode: "auto"
+    notes: "custom 布局零搬迁接管：小红书收藏记录.md/.xlsx + 图文类/ + 视频类/点点逐字稿/"
+
+  - id: "douyin"
+    display_name: "抖音"
+    node: "win-cn"
+    region: "cn"
+    order: 40
+    enabled: false
+    status: "planned"
+    adapter: "generic_v2"
+    source_rel_path: "collectors/cn/douyin"
+    deliverable_rel_path: "01-采集产物/抖音"
+    timeout_sec: 1200
+    execution_mode: "auto"
+    notes: "待建：收藏同步 + 音视频逐字稿提取"
+
+  - id: "channels"
+    display_name: "微信视频号"
+    node: "win-cn"
+    region: "cn"
+    order: 50
+    enabled: false
+    status: "planned"
+    adapter: "generic_v2"
+    source_rel_path: "collectors/cn/channels"
+    deliverable_rel_path: "01-采集产物/视频号"
+    timeout_sec: 900
+    execution_mode: "semi_auto"
+    notes: "待建：高风控平台，规划为半自动/辅助入库通道"
+
+  # ==================== 海外 5 平台（仅 mac-intl 写入）====================
+  - id: "youtube"
+    display_name: "YouTube"
+    node: "mac-intl"
+    region: "intl"
+    order: 10
+    enabled: false
+    status: "planned"
+    adapter: "generic_v2"
+    source_rel_path: "collectors/intl/youtube"
+    deliverable_rel_path: "01-采集产物/YouTube"
+    timeout_sec: 1200
+    execution_mode: "auto"
+    notes: "待建（海外首个落地）：API/RSS + yt-dlp 字幕逐字稿 + LLM 总结"
+
+  - id: "quora"
+    display_name: "Quora"
+    node: "mac-intl"
+    region: "intl"
+    order: 20
+    enabled: false
+    status: "planned"
+    adapter: "generic_v2"
+    source_rel_path: "collectors/intl/quora"
+    deliverable_rel_path: "01-采集产物/Quora"
+    timeout_sec: 900
+    execution_mode: "auto"
+    notes: "待建：浏览器登录态增量抓取图文问答"
+
+  - id: "x"
+    display_name: "X (Twitter)"
+    node: "mac-intl"
+    region: "intl"
+    order: 30
+    enabled: false
+    status: "planned"
+    adapter: "generic_v2"
+    source_rel_path: "collectors/intl/x"
+    deliverable_rel_path: "01-采集产物/X"
+    timeout_sec: 900
+    execution_mode: "auto"
+    notes: "待建：书签（Bookmarks）增量同步"
+
+  - id: "instagram"
+    display_name: "Instagram"
+    node: "mac-intl"
+    region: "intl"
+    order: 40
+    enabled: false
+    status: "planned"
+    adapter: "generic_v2"
+    source_rel_path: "collectors/intl/instagram"
+    deliverable_rel_path: "01-采集产物/Instagram"
+    timeout_sec: 1200
+    execution_mode: "auto"
+    notes: "待建：高风控，低频小批量 + 大随机间隔"
+
+  - id: "tiktok"
+    display_name: "TikTok"
+    node: "mac-intl"
+    region: "intl"
+    order: 50
+    enabled: false
+    status: "planned"
+    adapter: "generic_v2"
+    source_rel_path: "collectors/intl/tiktok"
+    deliverable_rel_path: "01-采集产物/TikTok"
+    timeout_sec: 1200
+    execution_mode: "auto"
+    notes: "待建：高风控，收藏同步 + 字幕/ASR"

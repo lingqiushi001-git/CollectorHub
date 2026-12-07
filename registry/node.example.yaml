@@ -1,0 +1,47 @@
+# 本机节点配置模板（复制为 node.local.yaml 后填写；node.local.yaml 已加入 .gitignore，严禁入库）
+# 也可全部通过环境变量注入：
+#   COLLECTOR_NODE_ID / COLLECTOR_DELIVERABLE_ROOT / COLLECTOR_STATE_ROOT / COLLECTOR_SCHEDULE_TIME
+
+node_id: "win-cn"                      # 可选: "win-cn" 或 "mac-intl"
+timezone: "Asia/Shanghai"
+
+# 必填：指向 OneDrive 共享根下的「90-自动运行」目录（本机填写，绝不写入代码库）
+deliverable_root: "${COLLECTOR_DELIVERABLE_ROOT}"
+
+# 可选：留空则自动使用系统标准私有目录
+#   macOS:   ~/.local/state/collector-hub
+#   Windows: %LOCALAPPDATA%\collector-hub
+state_root: ""
+
+# 定时任务时间配置（供部署脚本读取，不在代码中写死）
+schedule:
+  sync_time: "09:30"                   # 本节点每日采集触发时间（HH:MM）
+  aggregate_times: ["12:00", "22:00"]  # 仅 mac-intl 汇总任务使用
+  weekly_report_day: "SUN"             # 周报生成日
+  weekly_report_time: "21:00"          # 周报生成时间
+
+# Mac mini 全局 TUN 模式出口探测配置（仅 node_id == mac-intl 生效）
+vpn_gate:
+  enabled: true
+  timeout_sec: 8
+  probe_urls:
+    - "https://api.ip.sb/geoip"
+    - "https://ipinfo.io/json"
+  blocked_country_codes: ["CN"]
+  connectivity_check_urls:
+    - "https://www.youtube.com/generate_204"
+    - "https://x.com"
+
+# 可选：按平台覆盖 Python 解释器或额外命令参数（均为相对于本机私有路径或可留空自动探测各子目录 .venv）
+collector_overrides:
+  wechat:
+    enabled: true
+    profile: "default"
+    extra_args: []
+  zhihu:
+    enabled: true
+    extra_args: ["--max", "30"]
+  xhs:
+    enabled: true
+    profile: "default"
+    extra_args: []

@@ -1,0 +1,74 @@
+# 非敏感布局映射模板（可同步至 <deliverable_root>/03-脚本配置/内容采集/layout_map.yaml）
+# 严禁写入任何 API Key、Cookie、Access Secret 或本机绝对路径
+schema_version: "layout-map/v1"
+deliverable_root_label: "90-自动运行"
+
+shared_roots:
+  artifacts_dir: "01-采集产物"
+  summary_dir: "02-运行摘要/内容采集"
+  config_dir: "03-脚本配置/内容采集"
+
+summary_subdirs:
+  ops_nodes: "02-运行摘要/内容采集/ops/nodes"
+  ops_runs: "02-运行摘要/内容采集/ops/runs"
+  ops_snapshot: "02-运行摘要/内容采集/ops/snapshot/latest_status.json"
+  catalog_shards: "02-运行摘要/内容采集/catalog/shards"
+  catalog_unified: "02-运行摘要/内容采集/catalog/unified_catalog.jsonl"
+  reports_daily: "02-运行摘要/内容采集/reports/daily"
+  reports_weekly: "02-运行摘要/内容采集/reports/weekly"
+
+platforms:
+  wechat:
+    owner_node: "win-cn"
+    base_dir: "01-采集产物/公众号"
+    ledger_md: "01-采集产物/公众号/公众号收藏记录.md"
+    content_dirs: ["01-采集产物/公众号/文章类"]
+    assets_dir: "01-采集产物/公众号/assets"
+
+  xhs:
+    owner_node: "win-cn"
+    base_dir: "01-采集产物/小红书"
+    layout_preset: "custom"
+    # 以下四项直接对应 xhs-collector 的 custom 相对路径映射，实现存量零搬迁接管
+    xhs_custom_layout:
+      video_dir: "视频类/点点逐字稿"
+      image_dir: "图文类"
+      ledger_md: "小红书收藏记录.md"
+      ledger_xlsx: "小红书收藏记录.xlsx"
+
+  zhihu:
+    owner_node: "win-cn"
+    base_dir: "01-采集产物/知乎"
+    ledger_md: "01-采集产物/知乎/知乎收藏记录.md"
+    index_xlsx: "01-采集产物/知乎/链接表格/知乎收藏链接表格.xlsx"
+    content_dirs:
+      - "01-采集产物/知乎/图文类"
+      - "01-采集产物/知乎/视频类"
+
+  douyin:
+    owner_node: "win-cn"
+    base_dir: "01-采集产物/抖音"
+
+  channels:
+    owner_node: "win-cn"
+    base_dir: "01-采集产物/视频号"
+
+  youtube:
+    owner_node: "mac-intl"
+    base_dir: "01-采集产物/YouTube"
+
+  x:
+    owner_node: "mac-intl"
+    base_dir: "01-采集产物/X"
+
+  quora:
+    owner_node: "mac-intl"
+    base_dir: "01-采集产物/Quora"
+
+  instagram:
+    owner_node: "mac-intl"
+    base_dir: "01-采集产物/Instagram"
+
+  tiktok:
+    owner_node: "mac-intl"
+    base_dir: "01-采集产物/TikTok"
