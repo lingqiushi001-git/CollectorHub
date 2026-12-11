@@ -3,23 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .catalog import merge_unified_catalog
 from .config import HubConfig
+from .runtime import atomic_write_text, iso_week_key, now_local, to_local
 
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(path)
+_VALID_RUN_FILE_RE = re.compile(r"^\d{4}-\d{2}\.jsonl$")
 
 
 def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
@@ -34,22 +27,41 @@ def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
         return None
 
 
-def _load_all_runs(cfg: HubConfig) -> List[Dict[str, Any]]:
+def _load_all_runs(cfg: HubConfig, current: datetime) -> List[Dict[str, Any]]:
     runs_root = cfg.ops_root / "runs"
     records: List[Dict[str, Any]] = []
     if not runs_root.is_dir():
         return records
-    for jsonl in sorted(runs_root.rglob("*.jsonl")):
-        for line in jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = line.strip()
-            if not stripped:
+    cur_month = current.strftime("%Y-%m")
+    prev_month_dt = current.replace(day=1) - timedelta(days=1)
+    allowed_names = {f"{cur_month}.jsonl", f"{prev_month_dt.strftime('%Y-%m')}.jsonl"}
+
+    seen_run_ids = set()
+    for node_dir in sorted(runs_root.iterdir()):
+        if not node_dir.is_dir():
+            continue
+        for jsonl in sorted(node_dir.iterdir()):
+            if not jsonl.is_file():
                 continue
-            try:
-                obj = json.loads(stripped)
-                if isinstance(obj, dict):
+            if not _VALID_RUN_FILE_RE.match(jsonl.name) or jsonl.name not in allowed_names:
+                continue
+            for line in jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                    if not isinstance(obj, dict):
+                        continue
+                    rid = obj.get("run_id")
+                    if rid:
+                        rid_key = (str(obj.get("node_id") or node_dir.name), str(rid))
+                        if rid_key in seen_run_ids:
+                            continue
+                        seen_run_ids.add(rid_key)
                     records.append(obj)
-            except json.JSONDecodeError:
-                continue
+                except json.JSONDecodeError:
+                    continue
     return records
 
 
@@ -83,16 +95,19 @@ def aggregate_all(
     *,
     now: Optional[datetime] = None,
     write_weekly: bool = False,
+    allow_non_aggregator: bool = False,
 ) -> Dict[str, Any]:
     if cfg.deliverable_root is None:
         raise ValueError("deliverable_root 尚未配置，无法执行汇总")
+    if cfg.node_id != "mac-intl" and not allow_non_aggregator:
+        raise ValueError("仅允许 mac-intl 节点执行汇总写入，若需应急执行请传入 --allow-non-aggregator")
 
-    current = now or _utc_now()
+    current = to_local(now, cfg.timezone) if now else now_local(cfg.timezone)
     today_prefix = current.strftime("%Y-%m-%d")
     month_key = current.strftime("%Y-%m")
-    week_key = current.strftime("%Y-W%W")
+    week_key = iso_week_key(current)
 
-    all_runs = _load_all_runs(cfg)
+    all_runs = _load_all_runs(cfg, current)
     node_profiles = _load_node_profiles(cfg)
     catalog_summary = merge_unified_catalog(cfg)
 
@@ -117,10 +132,11 @@ def aggregate_all(
 
         nodes_summary[node_id] = {
             "display_name": meta.get("display_name", node_id),
-            "last_heartbeat": last_ts.isoformat() if last_ts else None,
+            "last_heartbeat": to_local(last_ts, cfg.timezone).isoformat() if last_ts else None,
             "stale": stale,
             "git_branch": (profile or {}).get("git_branch"),
             "git_commit": (profile or {}).get("git_commit"),
+            "branch_mismatch": bool((profile or {}).get("branch_mismatch", False)),
             "vpn_gate_last": (profile or {}).get("vpn_gate_last"),
         }
         if has_enabled and stale:
@@ -133,6 +149,19 @@ def aggregate_all(
                     "error_bundle_rel_path": None,
                 }
             )
+        if profile and profile.get("branch_mismatch"):
+            action_items.append(
+                {
+                    "node_id": node_id,
+                    "platform": "branch_guard",
+                    "severity": "yellow",
+                    "reason": (
+                        f"{meta.get('display_name', node_id)} 当前分支 `{profile.get('git_branch')}` "
+                        f"与期望分支 `{profile.get('expected_branch')}` 不一致"
+                    ),
+                    "error_bundle_rel_path": None,
+                }
+            )
 
     # 2. 10 平台聚合状态
     platforms_summary: Dict[str, Any] = {}
@@ -142,11 +171,12 @@ def aggregate_all(
         ]
         plat_runs.sort(key=lambda r: str(r.get("finished_at") or r.get("started_at") or ""))
         latest = plat_runs[-1] if plat_runs else None
-        today_new = sum(
-            int((r.get("metrics") or {}).get("fetched_new", 0) or 0)
-            for r in plat_runs
-            if str(r.get("started_at") or "").startswith(today_prefix)
-        )
+        today_new = 0
+        for r in plat_runs:
+            ts = _parse_iso(r.get("started_at"))
+            if ts and to_local(ts, cfg.timezone).strftime("%Y-%m-%d") == today_prefix:
+                today_new += int((r.get("metrics") or {}).get("fetched_new", 0) or 0)
+
         planned = (not spec.enabled) and spec.status == "planned"
         latest_status = latest.get("status") if latest else None
         health = _health_for_status(latest_status, planned)
@@ -168,21 +198,26 @@ def aggregate_all(
             "error_bundle_rel_path": (latest or {}).get("error_bundle_rel_path"),
         }
 
-        if not planned and latest and latest.get("action_required"):
-            action_items.append(
-                {
-                    "node_id": spec.node,
-                    "platform": spec.id,
-                    "severity": "red" if health == "red" else "yellow",
-                    "reason": str(latest["action_required"]),
-                    "error_bundle_rel_path": latest.get("error_bundle_rel_path"),
-                }
-            )
+        if not planned and latest:
+            reason = latest.get("action_required")
+            if health == "red" and not reason:
+                reason = f"{spec.display_name} 最近一次同步失败（status={latest_status or 'unknown'}），请检查报错包"
+            if reason:
+                action_items.append(
+                    {
+                        "node_id": spec.node,
+                        "platform": spec.id,
+                        "severity": "red" if health == "red" else "yellow",
+                        "reason": str(reason),
+                        "error_bundle_rel_path": latest.get("error_bundle_rel_path"),
+                    }
+                )
 
     overall_health = "green"
-    if any(item["severity"] == "red" for item in action_items):
+    non_planned_healths = [p["health"] for p in platforms_summary.values() if p["health"] != "planned"]
+    if any(item["severity"] == "red" for item in action_items) or "red" in non_planned_healths:
         overall_health = "red"
-    elif any(item["severity"] == "yellow" for item in action_items):
+    elif any(item["severity"] == "yellow" for item in action_items) or "yellow" in non_planned_healths:
         overall_health = "yellow"
 
     snapshot = {
@@ -201,15 +236,15 @@ def aggregate_all(
         },
     }
     snapshot_path = cfg.ops_root / "snapshot" / "latest_status.json"
-    _atomic_write_text(snapshot_path, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
+    atomic_write_text(snapshot_path, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
 
     daily_path = cfg.reports_root / "daily" / month_key / f"{today_prefix}_采集日报.md"
-    _atomic_write_text(daily_path, _render_daily_report(snapshot, today_prefix))
+    atomic_write_text(daily_path, _render_daily_report(snapshot, today_prefix, cfg.timezone))
 
     weekly_rel: Optional[str] = None
     if write_weekly:
         weekly_path = cfg.reports_root / "weekly" / f"{week_key}_采集周报.md"
-        _atomic_write_text(weekly_path, _render_weekly_report(snapshot, all_runs, current, week_key))
+        atomic_write_text(weekly_path, _render_weekly_report(snapshot, all_runs, current, week_key))
         weekly_rel = weekly_path.relative_to(cfg.deliverable_root).as_posix()
 
     return {
@@ -227,7 +262,7 @@ def _light_icon(health: str) -> str:
     return {"green": "🟢", "yellow": "🟡", "red": "🔴", "planned": "⚪"}.get(health, "⚪")
 
 
-def _render_daily_report(snapshot: Dict[str, Any], date_str: str) -> str:
+def _render_daily_report(snapshot: Dict[str, Any], date_str: str, tz_name: str = "Asia/Shanghai") -> str:
     lines = [
         "---",
         f"title: 内容采集汇总日报 ({date_str})",
@@ -242,7 +277,7 @@ def _render_daily_report(snapshot: Dict[str, Any], date_str: str) -> str:
         "",
         f"- **全局健康状态**：{_light_icon(snapshot['overall_health'])} `{snapshot['overall_health']}`",
         f"- **内容资产总库**：累计 `{snapshot['catalog_summary']['total_items']}` 篇（含逐字稿 `{snapshot['catalog_summary']['with_transcript']}` 篇，含文字总结 `{snapshot['catalog_summary']['with_summary']}` 篇）",
-        f"- **生成时间 (UTC)**：`{snapshot['generated_at']}`",
+        f"- **生成时间 ({tz_name})**：`{snapshot['generated_at']}`",
         "",
         "## 1. 今日需人工介入清单",
         "",
@@ -281,7 +316,7 @@ def _render_daily_report(snapshot: Dict[str, Any], date_str: str) -> str:
         "",
         "## 3. 双节点心跳与版本",
         "",
-        "| 节点 | 最近心跳 (UTC) | 分支 / Commit | 状态 |",
+        "| 节点 | 最近心跳 | 分支 / Commit | 状态 |",
         "| :--- | :--- | :--- | :--- |",
     ]
     for nid, ninfo in snapshot["nodes"].items():

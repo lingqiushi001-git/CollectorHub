@@ -11,6 +11,7 @@ nodes:
     inter_task_jitter_sec: [10, 25]
     default_schedule_hint: "09:30"
     heartbeat_stale_hours: 48
+    expected_branch: "release/win-prod"
 
   mac-intl:
     display_name: "Mac mini 海外节点 (全局 TUN)"
@@ -20,6 +21,7 @@ nodes:
     inter_task_jitter_sec: [30, 90]
     default_schedule_hint: "06:00"
     heartbeat_stale_hours: 36
+    expected_branch: "main"
 
 collectors:
   # ==================== 国内 5 平台（仅 win-cn 写入）====================
@@ -32,7 +34,6 @@ collectors:
     status: "active"
     adapter: "wechat"
     source_rel_path: "collectors/cn/wechat"
-    fallback_rel_path: "../wechat-collector"
     deliverable_rel_path: "01-采集产物/公众号"
     timeout_sec: 600
     execution_mode: "auto"
@@ -47,7 +48,6 @@ collectors:
     status: "active"
     adapter: "zhihu"
     source_rel_path: "collectors/cn/zhihu"
-    fallback_rel_path: "../zhihu-collector"
     deliverable_rel_path: "01-采集产物/知乎"
     timeout_sec: 900
     execution_mode: "auto"
@@ -63,7 +63,6 @@ collectors:
     status: "active"
     adapter: "xhs"
     source_rel_path: "collectors/cn/xhs"
-    fallback_rel_path: "../xhs-collector"
     deliverable_rel_path: "01-采集产物/小红书"
     timeout_sec: 1800
     execution_mode: "auto"

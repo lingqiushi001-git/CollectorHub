@@ -9,7 +9,7 @@ import random
 import subprocess
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -22,20 +22,30 @@ from .adapters import (
 from .catalog import scan_platform_catalog
 from .config import CollectorSpec, HubConfig
 from .redact import redact_command, redact_text
+from .runtime import LockBusyError, NodeRunLock, atomic_write_json, now_local
 from .vpn_gate import HttpFetchFn, VpnGateResult, check_vpn_gate
 
 SubprocessRunFn = Callable[..., subprocess.CompletedProcess]
 
+_EXIT_SEVERITY: Dict[int, int] = {
+    30: 100,
+    51: 95,
+    52: 90,
+    53: 85,
+    50: 80,
+    10: 75,
+    11: 70,
+    40: 50,
+    20: 40,
+    12: 10,
+    0: 0,
+}
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
-
-def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+def _pick_higher_severity_exit(current_exit: int, new_exit: int) -> int:
+    if _EXIT_SEVERITY.get(new_exit, 85) > _EXIT_SEVERITY.get(current_exit, 0):
+        return new_exit
+    return current_exit
 
 
 def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
@@ -69,10 +79,11 @@ def _git_info(repo_root: Path) -> Dict[str, Optional[str]]:
 
 
 def _check_dir_writable(path: Optional[Path]) -> bool:
-    if path is None or not path.exists():
+    if path is None:
         return False
-    probe = path / f".hub_write_probe_{os.getpid()}.tmp"
     try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".hub_write_probe_{os.getpid()}_{uuid.uuid4().hex[:6]}.tmp"
         probe.write_text("ok", encoding="utf-8")
         probe.unlink(missing_ok=True)
         return True
@@ -90,45 +101,102 @@ def write_node_profile(
     doctor_statuses: Optional[Dict[str, str]] = None,
     vpn_gate_last: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """生成并回传本节点环境与版本快照 node_profile.json（供 Mac 端跨机诊断 Windows 状态）。"""
+    """生成并回传本节点环境与版本快照 node_profile.json（增量合并既有状态，避免互相覆写）。"""
     git = _git_info(cfg.repo_root)
+    profile_path = cfg.node_ops_dir() / "node_profile.json" if cfg.deliverable_root is not None else None
+    prev_profile: Dict[str, Any] = {}
+    if profile_path is not None and profile_path.is_file():
+        try:
+            loaded = json.loads(profile_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev_profile = loaded
+        except (OSError, json.JSONDecodeError):
+            prev_profile = {}
+
+    prev_collectors = prev_profile.get("collectors") if isinstance(prev_profile.get("collectors"), dict) else {}
     collectors_info: Dict[str, Any] = {}
     for spec in cfg.collectors_for_node(only_enabled=False):
         source_dir = cfg.resolve_collector_source(spec)
         venv_found = False
         if source_dir is not None:
-            py_exec = detect_python_executable(source_dir)
+            py_exec = detect_python_executable(source_dir, override=spec.python_executable)
             venv_found = ".venv" in Path(py_exec).parts
         deliv_exists = (
             cfg.resolve_collector_deliverable(spec).exists()
             if cfg.deliverable_root is not None
             else False
         )
+        prev_c = prev_collectors.get(spec.id) if isinstance(prev_collectors.get(spec.id), dict) else {}
+        if doctor_statuses is not None and spec.id in doctor_statuses:
+            last_doc = doctor_statuses[spec.id]
+        else:
+            last_doc = prev_c.get("last_doctor_status")
         collectors_info[spec.id] = {
             "enabled": spec.enabled,
             "status": spec.status,
             "source_found": source_dir is not None,
             "venv_found": venv_found,
             "deliverable_dir_exists": deliv_exists,
-            "last_doctor_status": (doctor_statuses or {}).get(spec.id),
+            "last_doctor_status": last_doc,
         }
+
+    node_meta = cfg.nodes_meta.get(cfg.node_id) or {}
+    expected_branch = node_meta.get("expected_branch")
+    git_branch = git["git_branch"]
+    branch_mismatch = bool(
+        expected_branch and git_branch not in (None, "", "unknown") and git_branch != expected_branch
+    )
+    effective_vpn_gate = vpn_gate_last if vpn_gate_last is not None else prev_profile.get("vpn_gate_last")
+    ops_writable = (
+        _check_dir_writable(cfg.node_ops_dir())
+        if (cfg.deliverable_root is not None and cfg.deliverable_root.exists())
+        else False
+    )
 
     profile: Dict[str, Any] = {
         "schema_version": "node-profile/v1",
         "node_id": cfg.node_id,
-        "updated_at": _utc_now().isoformat(),
+        "updated_at": now_local(cfg.timezone).isoformat(),
         "os_platform": f"{py_platform.system()} {py_platform.release()}",
         "python_version": py_platform.python_version(),
-        "git_branch": git["git_branch"],
+        "git_branch": git_branch,
+        "expected_branch": expected_branch,
+        "branch_mismatch": branch_mismatch,
         "git_commit": git["git_commit"],
         "git_tag": git["git_tag"],
-        "deliverable_root_writable": _check_dir_writable(cfg.deliverable_root),
-        "vpn_gate_last": vpn_gate_last,
+        "deliverable_root_writable": ops_writable,
+        "vpn_gate_last": effective_vpn_gate,
         "collectors": collectors_info,
     }
-    if cfg.deliverable_root is not None and cfg.deliverable_root.exists():
-        _atomic_write_json(cfg.node_ops_dir() / "node_profile.json", profile)
+    if profile_path is not None and cfg.deliverable_root is not None and cfg.deliverable_root.exists():
+        atomic_write_json(profile_path, profile)
     return profile
+
+
+def _cleanup_old_error_bundles(errors_dir: Path, *, max_age_days: int = 30, max_files: int = 100) -> None:
+    if not errors_dir.is_dir():
+        return
+    try:
+        files = [p for p in errors_dir.iterdir() if p.is_file() and p.suffix == ".json"]
+    except OSError:
+        return
+    cutoff_ts = time.time() - max_age_days * 86400
+    remaining: List[Path] = []
+    for f in files:
+        try:
+            if f.stat().st_mtime < cutoff_ts:
+                f.unlink(missing_ok=True)
+            else:
+                remaining.append(f)
+        except OSError:
+            continue
+    if len(remaining) > max_files:
+        remaining.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale_file in remaining[max_files:]:
+            try:
+                stale_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _write_error_bundle(
@@ -144,13 +212,14 @@ def _write_error_bundle(
 ) -> Optional[str]:
     if cfg.deliverable_root is None:
         return None
-    bundle_path = cfg.node_ops_dir() / "errors" / f"{run_id}_{spec.id}.json"
+    errors_dir = cfg.node_ops_dir() / "errors"
+    bundle_path = errors_dir / f"{run_id}_{spec.id}.json"
     bundle = {
         "schema_version": "error-bundle/v1",
         "run_id": run_id,
         "node_id": cfg.node_id,
         "platform": spec.id,
-        "captured_at": _utc_now().isoformat(),
+        "captured_at": now_local(cfg.timezone).isoformat(),
         "git_commit": git_commit,
         "exit_code": norm.exit_code,
         "status": norm.status,
@@ -158,7 +227,8 @@ def _write_error_bundle(
         "stdout_excerpt_redacted": redact_text(stdout)[-4000:],
         "stderr_redacted": redact_text(stderr)[-8000:],
     }
-    _atomic_write_json(bundle_path, bundle)
+    atomic_write_json(bundle_path, bundle)
+    _cleanup_old_error_bundles(errors_dir)
     return bundle_path.relative_to(cfg.deliverable_root).as_posix()
 
 
@@ -175,8 +245,47 @@ def run_node_pipeline(
     vpn_fetch_fn: Optional[HttpFetchFn] = None,
 ) -> Dict[str, Any]:
     """在当前节点串行执行管辖的采集器，并写回遥测流水、节点快照与内容目录分片。"""
+    lock_path = cfg.state_root / "locks" / f"running_{cfg.node_id}.lock"
+    try:
+        with NodeRunLock(lock_path):
+            return _run_node_pipeline_locked(
+                cfg,
+                action=action,
+                platforms=platforms,
+                dry_run=dry_run,
+                force=force,
+                skip_catalog=skip_catalog,
+                skip_jitter=skip_jitter,
+                subprocess_run=subprocess_run,
+                vpn_fetch_fn=vpn_fetch_fn,
+            )
+    except LockBusyError:
+        return {
+            "ok": True,
+            "exit_code": 12,
+            "status": "lock_busy",
+            "node_id": cfg.node_id,
+            "message": "节点已有正在运行的任务，本次跳过",
+            "runs": [],
+            "catalog": [],
+            "node_profile": None,
+        }
+
+
+def _run_node_pipeline_locked(
+    cfg: HubConfig,
+    *,
+    action: str = "sync",
+    platforms: Optional[List[str]] = None,
+    dry_run: bool = False,
+    force: bool = False,
+    skip_catalog: bool = False,
+    skip_jitter: bool = False,
+    subprocess_run: Optional[SubprocessRunFn] = None,
+    vpn_fetch_fn: Optional[HttpFetchFn] = None,
+) -> Dict[str, Any]:
     runner = subprocess_run or subprocess.run
-    now = _utc_now()
+    now = now_local(cfg.timezone)
     month_key = now.strftime("%Y-%m")
     today_key = now.strftime("%Y-%m-%d")
     git = _git_info(cfg.repo_root)
@@ -202,13 +311,15 @@ def run_node_pipeline(
                 "region": str(node_meta.get("region") or "intl"),
                 "action": "vpn_gate",
                 "started_at": now.isoformat(),
-                "finished_at": _utc_now().isoformat(),
+                "finished_at": now_local(cfg.timezone).isoformat(),
                 "duration_sec": 0.0,
                 "status": "env_unavailable",
                 "exit_code": 11,
-                "message": vpn_result.reason,
+                "message": redact_text(vpn_result.reason),
                 "retry_at": None,
-                "action_required": f"请检查 Mac mini 全局 TUN VPN 状态：{vpn_result.reason}",
+                "action_required": redact_text(
+                    f"请检查 Mac mini 全局 TUN VPN 状态：{vpn_result.reason}"
+                ),
                 "error_bundle_rel_path": None,
                 "metrics": {},
             }
@@ -245,7 +356,7 @@ def run_node_pipeline(
                 time.sleep(random.uniform(lo, hi))
 
         run_id = uuid.uuid4().hex[:12]
-        started_at = _utc_now()
+        started_at = now_local(cfg.timezone)
         t0 = time.monotonic()
 
         # 单日幂等锁：避免 Windows 当天多次开关机重复抓取已成功平台
@@ -259,7 +370,7 @@ def run_node_pipeline(
                 "region": spec.region,
                 "action": action,
                 "started_at": started_at.isoformat(),
-                "finished_at": _utc_now().isoformat(),
+                "finished_at": now_local(cfg.timezone).isoformat(),
                 "duration_sec": 0.0,
                 "status": "skipped",
                 "exit_code": 0,
@@ -291,6 +402,8 @@ def run_node_pipeline(
                     env=inv.env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=spec.timeout_sec,
                     check=False,
                 )
@@ -303,8 +416,8 @@ def run_node_pipeline(
                     message=f"执行超时 ({spec.timeout_sec}s)",
                     action_required=f"{spec.display_name} 执行超时，建议核查网络或调大 timeout_sec",
                 )
-                stdout_raw = str(exc.stdout or "")
-                stderr_raw = str(exc.stderr or "TimeoutExpired")
+                stdout_raw = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
+                stderr_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "TimeoutExpired")
             except OSError as exc:
                 norm = NormalizedResult(
                     status="env_unavailable",
@@ -315,7 +428,7 @@ def run_node_pipeline(
                 stdout_raw, stderr_raw = "", str(exc)
 
             err_rel = None
-            if norm.exit_code != 0:
+            if norm.exit_code not in (0, 12):
                 err_rel = _write_error_bundle(
                     cfg,
                     run_id=run_id,
@@ -328,6 +441,8 @@ def run_node_pipeline(
                 )
 
         duration_sec = round(time.monotonic() - t0, 3)
+        safe_message = redact_text(norm.message)
+        safe_action = redact_text(norm.action_required) if norm.action_required else None
         record = {
             "schema_version": "ops-run/v1",
             "run_id": run_id,
@@ -336,13 +451,13 @@ def run_node_pipeline(
             "region": spec.region,
             "action": action,
             "started_at": started_at.isoformat(),
-            "finished_at": _utc_now().isoformat(),
+            "finished_at": now_local(cfg.timezone).isoformat(),
             "duration_sec": duration_sec,
             "status": norm.status,
             "exit_code": norm.exit_code,
-            "message": norm.message,
+            "message": safe_message,
             "retry_at": norm.retry_at,
-            "action_required": norm.action_required,
+            "action_required": safe_action,
             "error_bundle_rel_path": err_rel,
             "metrics": norm.metrics,
         }
@@ -354,10 +469,9 @@ def run_node_pipeline(
             _append_jsonl(cfg.node_runs_dir() / f"{month_key}.jsonl", record)
 
         if norm.exit_code == 0 and action == "sync" and not dry_run and idempotent_lock:
-            _atomic_write_json(marker, {"run_id": run_id, "completed_at": _utc_now().isoformat()})
+            atomic_write_json(marker, {"run_id": run_id, "completed_at": now_local(cfg.timezone).isoformat()})
 
-        if norm.exit_code != 0 and overall_exit == 0:
-            overall_exit = norm.exit_code
+        overall_exit = _pick_higher_severity_exit(overall_exit, norm.exit_code)
 
         # 同步完成后刷新本平台内容资产分片索引（全相对路径）
         if action == "sync" and not dry_run and not skip_catalog and cfg.deliverable_root is not None:
@@ -369,7 +483,7 @@ def run_node_pipeline(
         vpn_gate_last=vpn_result.to_dict() if vpn_result else None,
     )
     return {
-        "ok": overall_exit == 0,
+        "ok": overall_exit in (0, 12),
         "exit_code": overall_exit,
         "node_id": cfg.node_id,
         "vpn_gate": vpn_result.to_dict() if vpn_result else None,

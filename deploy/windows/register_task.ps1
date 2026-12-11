@@ -3,8 +3,7 @@
 注册 collector-hub Windows 国内节点（win-cn）每日定时采集任务（支持错过定时后开机补跑）。
 
 .DESCRIPTION
-零硬编码设计：脚本根据自身所在目录自动推导 collector-hub 仓库根目录，
-时间窗口与交付根目录通过参数或本机环境变量 / node.local.yaml 注入。
+零硬编码设计：不覆写用户全局 PYTHONPATH，通过局部包装脚本 run_win_cn.ps1 注入运行环境并落盘日志。
 #>
 param(
     [Parameter(Mandatory = $false)]
@@ -23,16 +22,28 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$SrcPath = Join-Path $RepoRoot "src"
-
-$ArgParts = @("-B", "-m", "hub", "--node", "win-cn")
-if ($DeliverableRoot) {
-    $ArgParts += @("--deliverable-root", "`"$DeliverableRoot`"")
+$RunnerScript = Join-Path $PSScriptRoot "run_win_cn.ps1"
+if (-not (Test-Path $RunnerScript)) {
+    throw "未找到运行包装脚本：$RunnerScript"
 }
-$ArgParts += @("run", "--action", "sync")
+
+$ResolvedPy = (Get-Command $PythonExe -ErrorAction Stop).Source
+if (-not $ResolvedPy) {
+    throw "无法解析 Python 可执行文件：$PythonExe"
+}
+
+$ArgParts = @(
+    "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
+    "-File", "`"$RunnerScript`"",
+    "-PythonExe", "`"$ResolvedPy`""
+)
+if ($DeliverableRoot) {
+    $ArgParts += @("-DeliverableRoot", "`"$DeliverableRoot`"")
+}
 $Arguments = $ArgParts -join " "
 
-$Action = New-ScheduledTaskAction -Execute $PythonExe -Argument $Arguments -WorkingDirectory $RepoRoot
+$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $Arguments -WorkingDirectory $RepoRoot
 $Trigger = New-ScheduledTaskTrigger -Daily -At $SyncTime
 $Settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
@@ -43,12 +54,6 @@ $Settings = New-ScheduledTaskSettingsSet `
 $Account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $Principal = New-ScheduledTaskPrincipal -UserId $Account -LogonType Interactive
 
-# 在工作目录中通过 PYTHONPATH 保证零安装可运行
-[Environment]::SetEnvironmentVariable("PYTHONPATH", $SrcPath, "User")
-if ($DeliverableRoot) {
-    [Environment]::SetEnvironmentVariable("COLLECTOR_DELIVERABLE_ROOT", $DeliverableRoot, "User")
-}
-
 Register-ScheduledTask `
     -TaskName $TaskName `
     -Action $Action `
@@ -57,5 +62,6 @@ Register-ScheduledTask `
     -Principal $Principal `
     -Force | Out-Null
 
-Write-Host "已注册 Windows 任务 '$TaskName'：每日 $SyncTime 串行执行 win-cn（已开启 StartWhenAvailable 开机补跑）。"
+Write-Host "已注册 Windows 任务 '$TaskName'：每日 $SyncTime 通过 run_win_cn.ps1 执行 win-cn（未修改全局 PYTHONPATH，已开启 StartWhenAvailable 开机补跑）。"
+Write-Host "Python：$ResolvedPy"
 Write-Host "仓库根目录：$RepoRoot"

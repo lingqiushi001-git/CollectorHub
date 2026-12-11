@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from .config import CollectorSpec, HubConfig
+from .runtime import atomic_write_text
 from .yaml_lite import loads_yaml_or_json
 
 _LEDGER_SKIP_NAMES = {
@@ -117,17 +118,19 @@ def build_catalog_item(
 
     title = _extract_title(fm, body, md_path.stem)
     author = str(fm.get("author") or fm.get("account") or "").strip()
-    source_url = fm.get("source_url") or fm.get("url") or fm.get("link")
-    if not source_url:
+    explicit_url = fm.get("source_url") or fm.get("url") or fm.get("link")
+    if explicit_url:
+        source_url: Optional[str] = str(explicit_url).strip()
+        uid_seed = source_url
+    else:
         match = _URL_RE.search(body[:2000])
         source_url = match.group(0) if match else None
-    else:
-        source_url = str(source_url).strip()
+        # 正文抓到的 URL 可能是通用主页/图床，仅用相对路径作 uid 种子防止跨文章静默覆盖
+        uid_seed = rel_md
 
     uid = str(fm.get("uid") or "").strip()
     if not uid:
-        seed = source_url or rel_md
-        digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha1(uid_seed.encode("utf-8")).hexdigest()[:16]
         uid = f"{spec.id}:{digest}"
 
     stat = md_path.stat()
@@ -185,13 +188,6 @@ def build_catalog_item(
     }
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(path)
-
-
 def scan_platform_catalog(cfg: HubConfig, spec: CollectorSpec) -> Dict[str, Any]:
     """扫描单个平台的交付物目录并原子写出本节点分片 JSONL。"""
     if cfg.deliverable_root is None:
@@ -199,20 +195,43 @@ def scan_platform_catalog(cfg: HubConfig, spec: CollectorSpec) -> Dict[str, Any]
     platform_dir = cfg.resolve_collector_deliverable(spec)
     shard_path = cfg.node_catalog_shards_dir(spec.node) / f"{spec.id}.jsonl"
 
+    if not platform_dir.is_dir():
+        return {
+            "platform": spec.id,
+            "indexed_items": 0,
+            "read_errors": 0,
+            "preserved_existing": shard_path.is_file(),
+            "shard_rel_path": shard_path.relative_to(cfg.deliverable_root).as_posix(),
+        }
+
     items: List[Dict[str, Any]] = []
-    if platform_dir.is_dir():
-        for md_path in sorted(platform_dir.rglob("*.md")):
-            if md_path.name.lower() in _LEDGER_SKIP_NAMES or md_path.name in _LEDGER_SKIP_NAMES:
-                continue
-            if any(part.startswith(".") for part in md_path.relative_to(platform_dir).parts):
-                continue
+    read_errors = 0
+    for md_path in sorted(platform_dir.rglob("*.md")):
+        if md_path.name.lower() in _LEDGER_SKIP_NAMES or md_path.name in _LEDGER_SKIP_NAMES:
+            continue
+        if any(part.startswith(".") for part in md_path.relative_to(platform_dir).parts):
+            continue
+        try:
             items.append(build_catalog_item(spec, md_path, cfg.deliverable_root))
+        except OSError:
+            read_errors += 1
+
+    if not items and shard_path.is_file() and shard_path.stat().st_size > 0:
+        return {
+            "platform": spec.id,
+            "indexed_items": 0,
+            "read_errors": read_errors,
+            "preserved_existing": True,
+            "shard_rel_path": shard_path.relative_to(cfg.deliverable_root).as_posix(),
+        }
 
     lines = [json.dumps(item, ensure_ascii=False) for item in items]
-    _atomic_write_text(shard_path, ("\n".join(lines) + "\n") if lines else "")
+    atomic_write_text(shard_path, ("\n".join(lines) + "\n") if lines else "")
     return {
         "platform": spec.id,
         "indexed_items": len(items),
+        "read_errors": read_errors,
+        "preserved_existing": False,
         "shard_rel_path": shard_path.relative_to(cfg.deliverable_root).as_posix(),
     }
 
@@ -245,7 +264,7 @@ def merge_unified_catalog(cfg: HubConfig) -> Dict[str, Any]:
         reverse=True,
     )
     lines = [json.dumps(item, ensure_ascii=False) for item in ordered]
-    _atomic_write_text(unified_path, ("\n".join(lines) + "\n") if lines else "")
+    atomic_write_text(unified_path, ("\n".join(lines) + "\n") if lines else "")
 
     by_platform: Dict[str, int] = {}
     by_media_type: Dict[str, int] = {}

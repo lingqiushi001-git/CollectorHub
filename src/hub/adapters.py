@@ -6,10 +6,12 @@ import json
 import os
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config import CollectorSpec, HubConfig
+from .redact import redact_text
 
 EXIT_STATUS_MAP: Dict[int, str] = {
     0: "ok",
@@ -44,8 +46,10 @@ class NormalizedResult:
     raw_json: Optional[Dict[str, Any]] = None
 
 
-def detect_python_executable(source_dir: Path) -> str:
-    """优先使用采集器自身独立的 .venv，确保各平台依赖严格隔离。"""
+def detect_python_executable(source_dir: Path, override: Optional[str] = None) -> str:
+    """优先使用配置覆盖或采集器自身独立的 .venv，确保各平台依赖严格隔离。"""
+    if override:
+        return override
     candidates = [
         source_dir / ".venv" / "Scripts" / "python.exe",
         source_dir / ".venv" / "bin" / "python",
@@ -81,6 +85,8 @@ def _parse_last_json_object(stdout: str) -> Optional[Dict[str, Any]]:
 
 def _base_env(source_dir: Path) -> Dict[str, str]:
     env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     src_dir = source_dir / "src"
     if src_dir.is_dir():
         existing = env.get("PYTHONPATH", "")
@@ -98,7 +104,7 @@ def build_invocation(
     *,
     dry_run: bool = False,
 ) -> InvocationSpec:
-    py = detect_python_executable(source_dir)
+    py = detect_python_executable(source_dir, override=spec.python_executable)
     env = _base_env(source_dir)
     deliverable_dir = cfg.resolve_collector_deliverable(spec) if cfg.deliverable_root else None
     profile_home = cfg.state_root / "profiles" / spec.id
@@ -123,6 +129,7 @@ def build_invocation(
     if spec.adapter == "xhs":
         env["XHS_HOME"] = str(profile_home)
         env["XHS_PROFILE"] = spec.profile
+        env.setdefault("XHS_LAYOUT", "custom")
         if deliverable_dir is not None:
             env["XHS_OUTPUT_DIR"] = str(deliverable_dir)
         cmd = [py, "-B", "-m", "xhs_collector", "--json"]
@@ -201,19 +208,27 @@ def _normalize_wechat(
         return NormalizedResult(
             status=EXIT_STATUS_MAP.get(returncode, "provider_error"),
             exit_code=returncode if returncode in EXIT_STATUS_MAP else 53,
-            message=stderr.strip()[:240] or "wechat-collector 未返回有效 JSON",
+            message=redact_text(stderr.strip())[:240] or "wechat-collector 未返回有效 JSON",
             action_required=f"排查 {spec.display_name} 运行报错包",
         )
     status = str(payload.get("status") or EXIT_STATUS_MAP.get(returncode, "provider_error"))
     raw_metrics = payload.get("metrics") or {}
     metrics = {
-        "fetched_new": int(raw_metrics.get("archived", raw_metrics.get("new_articles", 0)) or 0),
+        "fetched_new": int(
+            raw_metrics.get("new", raw_metrics.get("archived", raw_metrics.get("new_articles", 0)))
+            or 0
+        ),
         "updated": int(raw_metrics.get("updated", raw_metrics.get("images_refreshed", 0)) or 0),
         "skipped": int(raw_metrics.get("skipped", 0)) if raw_metrics.get("skipped") is not None else 0,
         "failed": int(raw_metrics.get("failed", raw_metrics.get("sources_failed", 0)) or 0),
         "pending_queue": 0,
         "dead_letter": 0,
-        "total_archived": int(raw_metrics.get("total_articles", raw_metrics.get("archived_total", 0)) or 0),
+        "total_archived": int(
+            raw_metrics.get(
+                "total", raw_metrics.get("total_articles", raw_metrics.get("archived_total", 0))
+            )
+            or 0
+        ),
         "quota_used": None,
     }
     action_required = None
@@ -226,12 +241,21 @@ def _normalize_wechat(
         action_required = f"{spec.display_name} 检测到 RSS 窗口断档 (WINDOW_GAP_SUSPECTED)，建议核对"
 
     next_info = payload.get("next") if isinstance(payload.get("next"), dict) else {}
+    retry_at = next_info.get("retry_at")
+    if not retry_at and next_info.get("retry_after_seconds") is not None:
+        try:
+            sec = int(next_info["retry_after_seconds"])
+            if sec > 0:
+                retry_at = (datetime.now(timezone.utc) + timedelta(seconds=sec)).isoformat()
+        except (TypeError, ValueError):
+            retry_at = None
+
     return NormalizedResult(
         status=status,
         exit_code=returncode if returncode in EXIT_STATUS_MAP else 53,
         message=str(payload.get("message") or payload.get("code") or status),
         metrics=metrics,
-        retry_at=next_info.get("retry_at"),
+        retry_at=retry_at,
         action_required=action_required,
         raw_json=payload,
     )
@@ -244,28 +268,47 @@ def _normalize_xhs(
         return NormalizedResult(
             status=EXIT_STATUS_MAP.get(returncode, "provider_error"),
             exit_code=returncode if returncode in EXIT_STATUS_MAP else 53,
-            message=stderr.strip()[:240] or "xhs-collector 未返回有效 JSON",
+            message=redact_text(stderr.strip())[:240] or "xhs-collector 未返回有效 JSON",
             action_required=f"排查 {spec.display_name} 运行报错包",
         )
     exit_code = int(payload.get("exit_code", returncode))
     status = EXIT_STATUS_MAP.get(exit_code, "provider_error")
-    raw_metrics = payload.get("metrics") or {}
-    stages = payload.get("stages") or {}
-    sync_stage = stages.get("sync") if isinstance(stages.get("sync"), dict) else {}
-    dispatch_stage = stages.get("dispatch") if isinstance(stages.get("dispatch"), dict) else {}
+    raw_metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+    stages = payload.get("stages") if isinstance(payload.get("stages"), dict) else {}
+
+    sync_m = (
+        raw_metrics.get("sync")
+        if isinstance(raw_metrics.get("sync"), dict)
+        else (stages.get("sync") if isinstance(stages.get("sync"), dict) else {})
+    )
+    disp_m = (
+        raw_metrics.get("dispatch")
+        if isinstance(raw_metrics.get("dispatch"), dict)
+        else (stages.get("dispatch") if isinstance(stages.get("dispatch"), dict) else {})
+    )
 
     fetched_new = int(
-        raw_metrics.get("new_notes", sync_stage.get("new_notes", sync_stage.get("added", 0))) or 0
+        sync_m.get(
+            "new",
+            raw_metrics.get("new_notes", sync_m.get("new_notes", sync_m.get("added", 0))),
+        )
+        or 0
     )
     updated = int(
-        raw_metrics.get("dispatched", dispatch_stage.get("processed", 0)) or 0
+        disp_m.get("succeeded", disp_m.get("processed", raw_metrics.get("dispatched", 0))) or 0
     )
-    failed = int(
-        raw_metrics.get("failed", dispatch_stage.get("failed", 0)) or 0
-    )
-    pending_queue = int(raw_metrics.get("pending", raw_metrics.get("backlog", 0)) or 0)
+    failed = int(disp_m.get("failed", raw_metrics.get("failed", 0)) or 0)
+
+    raw_backlog = raw_metrics.get("pending", raw_metrics.get("backlog", 0))
+    if isinstance(raw_backlog, dict):
+        pending_queue = sum(v for v in raw_backlog.values() if isinstance(v, int))
+    else:
+        pending_queue = int(raw_backlog or 0)
+
     total_archived = int(raw_metrics.get("total_notes", raw_metrics.get("total", 0)) or 0)
-    quota_used = raw_metrics.get("dd_calls_today", dispatch_stage.get("calls_used"))
+    quota_used = disp_m.get(
+        "dd_calls", disp_m.get("calls_used", raw_metrics.get("dd_calls_today"))
+    )
 
     if exit_code == 0 and fetched_new == 0 and updated == 0:
         status = "no_change"
@@ -308,16 +351,18 @@ def _normalize_zhihu(
             return NormalizedResult(
                 status="env_unavailable",
                 exit_code=11,
-                message=stderr.strip().splitlines()[-1][:240] if stderr.strip() else "zhihu 缺少依赖模块",
+                message=redact_text(stderr.strip().splitlines()[-1])[:240]
+                if stderr.strip()
+                else "zhihu 缺少依赖模块",
                 action_required=f"请在 {spec.node} 端为 {spec.display_name} 创建 .venv 并安装依赖",
             )
         return NormalizedResult(
             status="provider_error",
             exit_code=53,
-            message=stderr.strip()[:240] or "zhihu-sync 未返回有效 JSON",
+            message=redact_text(stderr.strip())[:240] or "zhihu-sync 未返回有效 JSON",
             action_required=f"排查 {spec.display_name} 运行报错包",
         )
-    # 映射 zhihu-sync 原始退出码（0/2/3/4）到 collector/v2 标准退出码
+    # 映射 zhihu-sync 原始退出码（0/2/3/4/5）到 collector/v2 标准退出码
     if returncode == 0 and payload.get("ok", True):
         fetched_new = int(payload.get("processed", payload.get("written", 0)) or 0)
         norm_exit = 0
@@ -331,6 +376,9 @@ def _normalize_zhihu(
     elif returncode == 4:
         norm_exit = 40
         status = "partial"
+    elif returncode == 5:
+        norm_exit = 12
+        status = "lock_busy"
     else:
         norm_exit = 53
         status = "provider_error"
@@ -338,11 +386,17 @@ def _normalize_zhihu(
     failed_favlists = int(payload.get("failed_favlists", 0) or 0)
     write_errors = int(payload.get("write_errors", 0) or 0)
     dead_letter = int(payload.get("failed_count", 0) or 0)
-    pending_left = int(payload.get("pending_left", payload.get("pending_total", 0)) or 0)
+    pending_left = int(
+        payload.get("pending_left", payload.get("pending_count", payload.get("pending_total", 0)))
+        or 0
+    )
     fetched_new = int(payload.get("processed", payload.get("written", 0)) or 0)
+    total_archived = int(payload.get("total_known", payload.get("known_count", 0)) or 0)
 
     action_required = None
-    if norm_exit == 50:
+    if norm_exit == 12:
+        action_required = None
+    elif norm_exit == 50:
         action_required = f"请在 {spec.node} 端配置环境变量 ZHIHU_ACCESS_SECRET"
     elif norm_exit == 10:
         action_required = f"请在 {spec.node} 端检查 {spec.display_name} 开放平台密钥或重新执行 zhihu-sync login"
@@ -362,7 +416,7 @@ def _normalize_zhihu(
             "failed": failed_favlists + write_errors,
             "pending_queue": pending_left,
             "dead_letter": dead_letter,
-            "total_archived": int(payload.get("total_known", 0) or 0),
+            "total_archived": total_archived,
             "quota_used": None,
         },
         retry_at=None,
@@ -379,7 +433,7 @@ def _normalize_generic(
         return NormalizedResult(
             status=EXIT_STATUS_MAP.get(norm_exit, "provider_error"),
             exit_code=norm_exit,
-            message=stderr.strip()[:240] or f"{spec.id} 未返回有效 JSON",
+            message=redact_text(stderr.strip())[:240] or f"{spec.id} 未返回有效 JSON",
             action_required=f"排查 {spec.display_name} 运行报错包",
         )
     status = str(payload.get("status") or EXIT_STATUS_MAP.get(norm_exit, "provider_error"))

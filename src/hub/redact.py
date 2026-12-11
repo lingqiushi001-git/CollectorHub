@@ -10,7 +10,9 @@ from typing import Iterable, List, Optional
 _SECRET_PATTERNS = [
     re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"']+"),
     re.compile(r"(?i)(cookie\s*[:=]\s*)[^\r\n]+"),
-    re.compile(r"(?i)((?:api[_-]?key|access[_-]?secret|secret|token|password)\s*[:=]\s*)[^\s\"',;]+"),
+    re.compile(r'(?i)("(?:api[_-]?key|access[_-]?secret|secret|token|password|cookie|authorization)"\s*:\s*")[^"]+(")'),
+    re.compile(r"(?i)([?&](?:api[_-]?key|access[_-]?secret|secret|token|password|key)=)[^&\s\"']+"),
+    re.compile(r"(?i)((?:api[_-]?key|access[_-]?secret|secret|token|password)\s*[:=]\s*)[^\s\"',;&]+"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
 ]
 
@@ -20,7 +22,9 @@ def redact_text(text: str, extra_secrets: Optional[Iterable[str]] = None) -> str
         return ""
     masked = text
     for pattern in _SECRET_PATTERNS:
-        if pattern.groups:
+        if pattern.groups == 2:
+            masked = pattern.sub(r"\1[REDACTED]\2", masked)
+        elif pattern.groups == 1:
             masked = pattern.sub(r"\1[REDACTED]", masked)
         else:
             masked = pattern.sub("[REDACTED]", masked)

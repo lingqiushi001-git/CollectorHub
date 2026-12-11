@@ -6,6 +6,7 @@ node_id: "win-cn"                      # 可选: "win-cn" 或 "mac-intl"
 timezone: "Asia/Shanghai"
 
 # 必填：指向 OneDrive 共享根下的「90-自动运行」目录（本机填写，绝不写入代码库）
+# Windows 路径请在 YAML 中使用单引号 'C:\Users\...' 或正斜杠 C:/Users/...，避免双引号反斜杠转义。
 deliverable_root: "${COLLECTOR_DELIVERABLE_ROOT}"
 
 # 可选：留空则自动使用系统标准私有目录
@@ -30,7 +31,7 @@ vpn_gate:
   blocked_country_codes: ["CN"]
   connectivity_check_urls:
     - "https://www.youtube.com/generate_204"
-    - "https://x.com"
+    - "https://www.google.com/generate_204"
 
 # 可选：按平台覆盖 Python 解释器或额外命令参数（均为相对于本机私有路径或可留空自动探测各子目录 .venv）
 collector_overrides:

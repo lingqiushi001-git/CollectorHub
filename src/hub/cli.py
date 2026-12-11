@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import sys
 from pathlib import Path
 from typing import List, Optional
 
@@ -12,6 +13,7 @@ from . import __version__
 from .aggregator import aggregate_all
 from .catalog import scan_platform_catalog
 from .config import load_hub_config
+from .redact import redact_text
 from .runner import run_node_pipeline
 from .vpn_gate import check_vpn_gate
 
@@ -45,6 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_agg = sub.add_parser("aggregate", help="汇总双端遥测与分片目录，输出快照与日报/周报")
     p_agg.add_argument("--weekly", action="store_true", help="同时生成本周周报")
+    p_agg.add_argument(
+        "--allow-non-aggregator",
+        action="store_true",
+        help="应急参数：允许在非 mac-intl 节点上执行汇总写入",
+    )
 
     sub.add_parser("vpn-check", help="仅执行全局 TUN 出口 IP 与外网连通性校验")
 
@@ -55,9 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _dispatch(args: argparse.Namespace) -> int:
     cfg = load_hub_config(
         node_config_path=Path(args.config) if args.config else None,
         node_id_override=args.node,
@@ -109,7 +114,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "aggregate":
-        out = aggregate_all(cfg, write_weekly=args.weekly)
+        out = aggregate_all(
+            cfg,
+            write_weekly=args.weekly,
+            allow_non_aggregator=args.allow_non_aggregator,
+        )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
@@ -134,6 +143,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     return 1
+
+
+def _emit_cli_error(exit_code: int, status: str, exc: Exception) -> int:
+    msg = redact_text(str(exc) or exc.__class__.__name__)
+    payload = {
+        "ok": False,
+        "exit_code": exit_code,
+        "status": status,
+        "message": msg,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(f"[collector-hub:{status}] {msg}", file=sys.stderr)
+    return exit_code
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _dispatch(args)
+    except (ValueError, FileNotFoundError) as exc:
+        return _emit_cli_error(50, "invalid", exc)
+    except (PermissionError, OSError) as exc:
+        return _emit_cli_error(52, "persist_failed", exc)
+    except Exception as exc:
+        return _emit_cli_error(53, "provider_error", exc)
 
 
 if __name__ == "__main__":

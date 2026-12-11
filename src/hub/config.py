@@ -44,12 +44,12 @@ class CollectorSpec:
     adapter: str
     source_rel_path: str
     deliverable_rel_path: str
-    fallback_rel_path: Optional[str] = None
     timeout_sec: int = 900
     execution_mode: str = "auto"
     sync_max_items: Optional[int] = None
     notes: str = ""
     profile: str = "default"
+    python_executable: Optional[str] = None
     extra_args: List[str] = field(default_factory=list)
 
 
@@ -103,10 +103,6 @@ class HubConfig:
         primary = (self.repo_root / spec.source_rel_path).resolve()
         if primary.is_dir():
             return primary
-        if spec.fallback_rel_path:
-            fallback = (self.repo_root / spec.fallback_rel_path).resolve()
-            if fallback.is_dir():
-                return fallback
         return None
 
     def resolve_collector_deliverable(self, spec: CollectorSpec) -> Path:
@@ -136,7 +132,7 @@ def load_hub_config(
     registry_path = root / "registry" / "collectors.yaml"
     registry_data = loads_yaml_or_json(registry_path.read_text(encoding="utf-8"))
 
-    # 本机私有配置查找顺序：显式参数 -> 环境变量 -> registry/node.local.yaml -> node.example.yaml
+    # 本机私有配置查找顺序：显式参数 -> COLLECTOR_HUB_CONFIG -> registry/node.local.yaml -> registry/node.local.json
     node_cfg_data: Dict[str, Any] = {}
     candidates: List[Path] = []
     if node_config_path:
@@ -172,6 +168,10 @@ def load_hub_config(
         or os.environ.get("COLLECTOR_DELIVERABLE_ROOT")
         or str(node_cfg_data.get("deliverable_root") or "").strip()
     )
+    if any(ch in raw_deliverable for ch in ("\n", "\r", "\t")):
+        raise ValueError(
+            "deliverable_root 包含非法控制字符（如 \\n/\\r/\\t）；Windows 路径请在 YAML 中使用单引号 'C:\\...' 或正斜杠 C:/..."
+        )
     deliverable_root = Path(raw_deliverable).expanduser().resolve() if raw_deliverable else None
 
     raw_state = (
@@ -179,6 +179,10 @@ def load_hub_config(
         or os.environ.get("COLLECTOR_STATE_ROOT")
         or str(node_cfg_data.get("state_root") or "").strip()
     )
+    if any(ch in raw_state for ch in ("\n", "\r", "\t")):
+        raise ValueError(
+            "state_root 包含非法控制字符（如 \\n/\\r/\\t）；Windows 路径请在 YAML 中使用单引号 'C:\\...' 或正斜杠 C:/..."
+        )
     state_root = Path(raw_state).expanduser().resolve() if raw_state else default_state_root()
 
     schedule = dict(node_cfg_data.get("schedule") or {})
@@ -215,13 +219,13 @@ def load_hub_config(
                 status=str(raw.get("status") or "planned"),
                 adapter=str(raw.get("adapter") or "generic_v2"),
                 source_rel_path=str(raw["source_rel_path"]),
-                fallback_rel_path=raw.get("fallback_rel_path"),
                 deliverable_rel_path=str(raw["deliverable_rel_path"]),
                 timeout_sec=int(ov.get("timeout_sec", raw.get("timeout_sec", 900))),
                 execution_mode=str(raw.get("execution_mode") or "auto"),
                 sync_max_items=raw.get("sync_max_items"),
                 notes=str(raw.get("notes") or ""),
                 profile=str(ov.get("profile") or "default"),
+                python_executable=str(ov["python"]).strip() if ov.get("python") else None,
                 extra_args=list(ov.get("extra_args") or []),
             )
         )
