@@ -102,18 +102,28 @@ class NodeRunLock:
             return
         fd = self._fd
         self._fd = None
+        # 重试 3 次释放锁，避免锁泄露
+        import sys
+        import time
+        
         try:
-            if sys.platform.startswith("win"):
-                import msvcrt
+            for attempt in range(3):
+                try:
+                    if sys.platform.startswith("win"):
+                        import msvcrt
 
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
 
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    break  # 成功则退出重试循环
+                except OSError as exc:
+                    if attempt == 2:  # 最后一次失败则记录警告
+                        print(f"警告：释放节点锁失败: {exc}", file=sys.stderr)
+                    else:
+                        time.sleep(0.05)  # 重试前短暂等待
         finally:
             try:
                 os.close(fd)

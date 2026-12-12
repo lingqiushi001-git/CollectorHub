@@ -29,11 +29,20 @@ def redact_text(text: str, extra_secrets: Optional[Iterable[str]] = None) -> str
         else:
             masked = pattern.sub("[REDACTED]", masked)
 
-    # 隐藏用户主目录绝对路径
-    home_str = str(Path.home())
-    if home_str and len(home_str) > 3:
-        masked = masked.replace(home_str, "~")
-        masked = masked.replace(home_str.replace("\\", "/"), "~")
+    # 隐藏用户主目录和 Windows 常见用户目录绝对路径
+    sensitive_paths = [
+        str(Path.home()),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("APPDATA", ""),
+        os.environ.get("TEMP", ""),
+        os.environ.get("TMP", ""),
+    ]
+    
+    for path in sensitive_paths:
+        if path and len(path) > 3:
+            # 替换反斜杠和正斜杠两种形式
+            masked = masked.replace(path, "~")
+            masked = masked.replace(path.replace("\\", "/"), "~")
 
     # 隐藏当前进程环境变量中的敏感值
     for key, val in os.environ.items():

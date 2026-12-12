@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.apollo.collector-hub.aggregate</string>
+    
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/python3</string>
+        <string>-B</string>
+        <string>-m</string>
+        <string>hub</string>
+        <string>--node</string>
+        <string>mac-intl</string>
+        <string>aggregate</string>
+    </array>
+    
+    <key>WorkingDirectory</key>
+    <string>/Users/apollo/Workspace/collectors/collector-hub</string>
+    
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONPATH</key>
+        <string>/Users/apollo/Workspace/collectors/collector-hub/src</string>
+        <key>COLLECTOR_DELIVERABLE_ROOT</key>
+        <string>/Users/apollo/OneDrive-个人/90-自动运行</string>
+        <key>COLLECTOR_NODE_ID</key>
+        <string>mac-intl</string>
+        <key>PYTHONUTF8</key>
+        <string>1</string>
+        <key>PYTHONIOENCODING</key>
+        <string>utf-8</string>
+    </dict>
+    
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict>
+            <key>Hour</key>
+            <integer>12</integer>
+            <key>Minute</key>
+            <integer>0</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>22</integer>
+            <key>Minute</key>
+            <integer>0</integer>
+        </dict>
+    </array>
+    
+    <key>StandardOutPath</key>
+    <string>/Users/apollo/.local/state/collector-hub/logs/mac-intl-aggregate.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/apollo/.local/state/collector-hub/logs/mac-intl-aggregate.error.log</string>
+    
+    <key>KeepAlive</key>
+    <false/>
+    
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>

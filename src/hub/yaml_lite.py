@@ -12,6 +12,24 @@ from typing import Any, List, Tuple
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
+# 环境变量白名单：仅允许展开这些安全的变量
+_SAFE_ENV_VARS = {
+    # 系统路径变量
+    "HOME",           # 用户主目录
+    "USERPROFILE",    # Windows 用户主目录
+    "TEMP",           # 临时目录
+    "TMP",            # 临时目录
+    "LOCALAPPDATA",   # Windows 本地应用数据
+    "APPDATA",        # Windows 应用数据
+    "XDG_STATE_HOME", # Linux 状态目录
+    "XDG_DATA_HOME",  # Linux 数据目录
+    # collector-hub 项目使用的配置变量
+    "COLLECTOR_NODE_ID",
+    "COLLECTOR_DELIVERABLE_ROOT",
+    "COLLECTOR_STATE_ROOT",
+    "COLLECTOR_SCHEDULE_TIME",
+}
+
 
 def _strip_comment(line: str) -> str:
     in_single = False
@@ -28,8 +46,25 @@ def _strip_comment(line: str) -> str:
 
 
 def _expand_env(value: str) -> str:
+    """展开环境变量占位符，仅允许白名单中的变量。
+    
+    Args:
+        value: 包含 ${VAR_NAME} 占位符的字符串
+        
+    Returns:
+        展开后的字符串
+        
+    Raises:
+        ValueError: 如果尝试展开白名单外的环境变量
+    """
     def _replace(match: re.Match[str]) -> str:
-        return os.environ.get(match.group(1), "")
+        var_name = match.group(1)
+        if var_name not in _SAFE_ENV_VARS:
+            raise ValueError(
+                f"环境变量 '{var_name}' 不在白名单中。"
+                f"允许的变量: {', '.join(sorted(_SAFE_ENV_VARS))}"
+            )
+        return os.environ.get(var_name, "")
 
     return _ENV_PATTERN.sub(_replace, value)
 

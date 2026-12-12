@@ -59,6 +59,7 @@ def _git_info(repo_root: Path) -> Dict[str, Optional[str]]:
         try:
             proc = subprocess.run(
                 ["git", "-C", str(repo_root), *args],
+                shell=False,  # 显式禁用 shell，防止命令注入
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -416,8 +417,9 @@ def _run_node_pipeline_locked(
                     message=f"执行超时 ({spec.timeout_sec}s)",
                     action_required=f"{spec.display_name} 执行超时，建议核查网络或调大 timeout_sec",
                 )
-                stdout_raw = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
-                stderr_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "TimeoutExpired")
+                # 显式检查 None，防止空指针异常
+                stdout_raw = exc.stdout.decode("utf-8", errors="replace") if exc.stdout else ""
+                stderr_raw = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
             except OSError as exc:
                 norm = NormalizedResult(
                     status="env_unavailable",
