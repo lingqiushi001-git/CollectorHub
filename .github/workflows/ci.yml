@@ -1,0 +1,40 @@
+name: collector-hub CI
+
+on:
+  push:
+    branches: [main, release/win-prod]
+  pull_request:
+
+jobs:
+  hub-and-collectors:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run collector-hub unit tests
+        env:
+          PYTHONPATH: src
+        run: python -B -m unittest discover -s tests -v
+      - name: Check macOS launchd installer syntax
+        if: runner.os != 'Windows'
+        run: bash -n deploy/macos/install_launchd.sh
+      - name: Run wechat security & contract checks
+        env:
+          PYTHONPATH: collectors/cn/wechat/src
+        run: |
+          python -B -m unittest discover -s collectors/cn/wechat/tests -p "test_security_hygiene.py" -v
+          python -B -m unittest discover -s collectors/cn/wechat/tests -p "test_contract_and_exit_codes.py" -v
+      - name: Run xhs PII checks
+        env:
+          PYTHONPATH: collectors/cn/xhs/src
+        run: python -B -m unittest discover -s collectors/cn/xhs/tests -p "test_no_pii_leak.py" -v
+      - name: Run zhihu core tests
+        env:
+          PYTHONPATH: collectors/cn/zhihu/src
+        run: python -B -m unittest discover -s collectors/cn/zhihu/tests -v

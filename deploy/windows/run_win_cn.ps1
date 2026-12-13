@@ -10,7 +10,10 @@ param(
     [string]$PythonExe = "python",
 
     [Parameter(Mandatory = $false)]
-    [string]$Action = "sync"
+    [string]$Action = "sync",
+
+    [Parameter(Mandatory = $false)]
+    [int]$RetentionDays = 30
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,13 +31,20 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $Today = Get-Date -Format "yyyy-MM-dd"
 $LogFile = Join-Path $LogDir "win-cn_$Today.log"
 
+if ($RetentionDays -gt 0) {
+    $Cutoff = (Get-Date).AddDays(-$RetentionDays)
+    Get-ChildItem -Path $LogDir -Filter "win-cn_*.log" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -lt $Cutoff } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 $CmdArgs = @("-B", "-m", "hub", "--node", "win-cn")
 if ($DeliverableRoot) {
     $CmdArgs += @("--deliverable-root", $DeliverableRoot)
 }
 $CmdArgs += @("run", "--action", $Action)
 
-"=== [$(Get-Date -Format 'o')] start: $PythonExe $($CmdArgs -join ' ') ===" | Out-File -FilePath $LogFile -Append -Encoding utf8
+"=== [$(Get-Date -Format 'o')] start: win-cn action=$Action ===" | Out-File -FilePath $LogFile -Append -Encoding utf8
 
 Push-Location $RepoRoot
 try {

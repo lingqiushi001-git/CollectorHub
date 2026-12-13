@@ -3,6 +3,12 @@
   "$id": "https://collector-hub.local/contracts/telemetry_ops.schema.json",
   "title": "collector-hub Ops Telemetry & Snapshot Schemas (ops/v1)",
   "description": "定义运维监控底座（ops/）下的四类结构：运行流水 run_record、节点环境快照 node_profile、脱敏报错包 error_bundle、全局汇总快照 latest_status。",
+  "oneOf": [
+    { "$ref": "#/$defs/run_record" },
+    { "$ref": "#/$defs/node_profile" },
+    { "$ref": "#/$defs/error_bundle" },
+    { "$ref": "#/$defs/latest_status" }
+  ],
   "$defs": {
     "node_id": {
       "type": "string",
@@ -53,6 +59,7 @@
         "platform": { "type": "string", "minLength": 1 },
         "region": { "type": "string", "enum": ["cn", "intl"] },
         "action": { "type": "string", "enum": ["doctor", "auth", "sync", "report", "vpn_gate"] },
+        "dry_run": { "type": "boolean" },
         "started_at": { "type": "string", "format": "date-time" },
         "finished_at": { "type": "string", "format": "date-time" },
         "duration_sec": { "type": "number", "minimum": 0 },

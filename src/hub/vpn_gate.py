@@ -9,12 +9,29 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 HttpFetchFn = Callable[[str, float], tuple[int, str]]
+
+_ISO2_RE = re.compile(r"^[A-Z]{2}$")
+_CN_ALIASES = {"CHINA", "PEOPLE'S REPUBLIC OF CHINA", "PRC", "CN"}
+
+
+def _normalize_country_code(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().upper()
+    if not val:
+        return None
+    if val in _CN_ALIASES:
+        return "CN"
+    if _ISO2_RE.match(val):
+        return val
+    return None
 
 
 @dataclass
@@ -62,9 +79,11 @@ def check_vpn_gate(
     connectivity_check_urls: Iterable[str] = ("https://www.youtube.com/generate_204",),
     timeout_sec: float = 8.0,
     fetch_fn: Optional[HttpFetchFn] = None,
+    max_retries: int = 1,
 ) -> VpnGateResult:
     fetcher = fetch_fn or _default_fetch
-    blocked = {c.upper() for c in blocked_country_codes}
+    blocked = {c.strip().upper() for c in blocked_country_codes if isinstance(c, str) and c.strip()}
+    retries = max(0, int(max_retries))
 
     country_code: Optional[str] = None
     ip_raw: Optional[str] = None
@@ -72,20 +91,37 @@ def check_vpn_gate(
     probe_errors: List[str] = []
 
     for url in probe_urls:
-        try:
-            status, body = fetcher(url, timeout_sec)
-            if status >= 400:
-                probe_errors.append(f"{url}: HTTP {status}")
-                continue
-            data = json.loads(body)
-            cc = data.get("country_code") or data.get("country") or data.get("countryCode")
-            ip_raw = data.get("ip") or data.get("query")
-            if isinstance(cc, str) and cc.strip():
-                country_code = cc.strip().upper()
-                used_probe = url
+        if not isinstance(url, str) or not url.strip():
+            continue
+        for attempt in range(retries + 1):
+            try:
+                status, body = fetcher(url, timeout_sec)
+                if status >= 500 and attempt < retries:
+                    probe_errors.append(f"{url}: HTTP {status}")
+                    continue
+                if status >= 400:
+                    probe_errors.append(f"{url}: HTTP {status}")
+                    break
+                data = json.loads(body)
+                if not isinstance(data, dict):
+                    probe_errors.append(f"{url}: 响应 JSON 非对象")
+                    break
+                cc_raw = data.get("country_code") or data.get("country") or data.get("countryCode")
+                cc_norm = _normalize_country_code(cc_raw)
+                raw_ip_val = data.get("ip") or data.get("query")
+                ip_raw = str(raw_ip_val) if raw_ip_val is not None else None
+                if cc_norm:
+                    country_code = cc_norm
+                    used_probe = url
+                    break
+                probe_errors.append(f"{url}: 国家码字段无效 ({cc_raw!r})")
                 break
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-            probe_errors.append(f"{url}: {exc}")
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
+                probe_errors.append(f"{url}: {exc}")
+                if attempt >= retries:
+                    break
+        if country_code:
+            break
 
     if not country_code:
         return VpnGateResult(
@@ -111,19 +147,34 @@ def check_vpn_gate(
 
     connectivity_ok = False
     conn_errors: List[str] = []
-    check_list = list(connectivity_check_urls)
+    check_list = [u for u in connectivity_check_urls if isinstance(u, str) and u.strip()]
     if not check_list:
-        connectivity_ok = True
-    else:
-        for url in check_list:
+        return VpnGateResult(
+            ok=False,
+            exit_code=11,
+            country_code=country_code,
+            ip_masked=_mask_ip(ip_raw),
+            probe_url=used_probe,
+            connectivity_ok=False,
+            reason="未配置海外连通性校验地址 (connectivity_check_urls 为空)",
+        )
+
+    for url in check_list:
+        for attempt in range(retries + 1):
             try:
                 status, _ = fetcher(url, timeout_sec)
                 if 200 <= status < 400:
                     connectivity_ok = True
                     break
                 conn_errors.append(f"{url}: HTTP {status}")
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if status < 500 or attempt >= retries:
+                    break
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError, TypeError) as exc:
                 conn_errors.append(f"{url}: {exc}")
+                if attempt >= retries:
+                    break
+        if connectivity_ok:
+            break
 
     if not connectivity_ok:
         return VpnGateResult(

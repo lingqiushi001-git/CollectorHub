@@ -487,11 +487,11 @@ README.md 提到 mac-intl 节点计划调度，但仓库中无 `deploy/macos/com
         <string>sync</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>/Users/apollo/Workspace/collectors/collector-hub</string>
+    <string><HOME>/Workspace/collectors/collector-hub</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>COLLECTOR_DELIVERABLE_ROOT</key>
-        <string>/Users/apollo/OneDrive-个人/90-自动运行</string>
+        <string><HOME>/OneDrive-个人/90-自动运行</string>
     </dict>
     <key>StartCalendarInterval</key>
     <dict>
@@ -501,9 +501,9 @@ README.md 提到 mac-intl 节点计划调度，但仓库中无 `deploy/macos/com
         <integer>0</integer>
     </dict>
     <key>StandardOutPath</key>
-    <string>/Users/apollo/.local/state/collector-hub/logs/mac-intl.log</string>
+    <string><HOME>/.local/state/collector-hub/logs/mac-intl.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/apollo/.local/state/collector-hub/logs/mac-intl.error.log</string>
+    <string><HOME>/.local/state/collector-hub/logs/mac-intl.error.log</string>
 </dict>
 </plist>
 ```

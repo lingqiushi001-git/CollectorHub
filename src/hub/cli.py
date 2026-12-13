@@ -15,6 +15,7 @@ from .catalog import scan_platform_catalog
 from .config import load_hub_config
 from .redact import redact_text
 from .runner import run_node_pipeline
+from .runtime import LockBusyError, NodeRunLock
 from .vpn_gate import check_vpn_gate
 
 
@@ -105,11 +106,27 @@ def _dispatch(args: argparse.Namespace) -> int:
         return int(out["exit_code"])
 
     if args.command == "catalog":
-        targets = cfg.collectors_for_node(only_enabled=True)
-        if args.platform:
-            wanted = set(args.platform)
-            targets = [c for c in targets if c.id in wanted]
-        results = [scan_platform_catalog(cfg, spec) for spec in targets]
+        targets = cfg.resolve_target_collectors(args.platform, only_enabled=True)
+        lock_path = cfg.state_root / "locks" / f"running_{cfg.node_id}.lock"
+        try:
+            with NodeRunLock(lock_path):
+                results = [scan_platform_catalog(cfg, spec) for spec in targets]
+        except LockBusyError:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "exit_code": 12,
+                        "status": "lock_busy",
+                        "node_id": cfg.node_id,
+                        "message": "节点已有正在运行的任务，本次跳过分片扫描",
+                        "shards": [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 12
         print(json.dumps({"ok": True, "node_id": cfg.node_id, "shards": results}, ensure_ascii=False, indent=2))
         return 0
 
@@ -120,7 +137,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             allow_non_aggregator=args.allow_non_aggregator,
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        return int(out.get("exit_code", 0))
 
     if args.command == "init-shared-config":
         target_dir = cfg.shared_config_root

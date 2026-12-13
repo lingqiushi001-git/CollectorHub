@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .yaml_lite import loads_yaml_or_json
+
+_NODE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def detect_repo_root(start: Optional[Path] = None) -> Path:
@@ -101,6 +112,8 @@ class HubConfig:
 
     def resolve_collector_source(self, spec: CollectorSpec) -> Optional[Path]:
         primary = (self.repo_root / spec.source_rel_path).resolve()
+        if not _is_within(primary, self.repo_root):
+            raise ValueError(f"采集器源码路径越界: {spec.source_rel_path}")
         if primary.is_dir():
             return primary
         return None
@@ -108,7 +121,10 @@ class HubConfig:
     def resolve_collector_deliverable(self, spec: CollectorSpec) -> Path:
         if self.deliverable_root is None:
             raise ValueError("COLLECTOR_DELIVERABLE_ROOT / deliverable_root 尚未配置")
-        return self.deliverable_root / Path(*spec.deliverable_rel_path.split("/"))
+        target = (self.deliverable_root / Path(*spec.deliverable_rel_path.split("/"))).resolve()
+        if not _is_within(target, self.deliverable_root):
+            raise ValueError(f"采集器交付路径越界: {spec.deliverable_rel_path}")
+        return target
 
     def collectors_for_node(
         self, node_id: Optional[str] = None, *, only_enabled: bool = True
@@ -118,6 +134,19 @@ class HubConfig:
         if only_enabled:
             items = [c for c in items if c.enabled]
         return sorted(items, key=lambda c: (c.order, c.id))
+
+    def resolve_target_collectors(
+        self, platforms: Optional[List[str]] = None, *, only_enabled: bool = True
+    ) -> List[CollectorSpec]:
+        targets = self.collectors_for_node(only_enabled=only_enabled)
+        if not platforms:
+            return targets
+        available = {c.id for c in targets}
+        invalid = sorted({p for p in platforms if p not in available})
+        if invalid:
+            raise ValueError(f"节点 {self.node_id} 不存在或未启用指定平台: {', '.join(invalid)}")
+        wanted = set(platforms)
+        return [c for c in targets if c.id in wanted]
 
 
 def load_hub_config(
@@ -134,21 +163,31 @@ def load_hub_config(
 
     # 本机私有配置查找顺序：显式参数 -> COLLECTOR_HUB_CONFIG -> registry/node.local.yaml -> registry/node.local.json
     node_cfg_data: Dict[str, Any] = {}
-    candidates: List[Path] = []
-    if node_config_path:
-        candidates.append(Path(node_config_path))
     env_cfg = os.environ.get("COLLECTOR_HUB_CONFIG")
-    if env_cfg:
-        candidates.append(Path(env_cfg))
-    candidates.append(root / "registry" / "node.local.yaml")
-    candidates.append(root / "registry" / "node.local.json")
-
-    for candidate in candidates:
-        if candidate.is_file():
-            loaded = loads_yaml_or_json(candidate.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                node_cfg_data = loaded
-                break
+    if node_config_path is not None:
+        explicit = Path(node_config_path).expanduser()
+        if not explicit.is_file():
+            raise FileNotFoundError(f"指定的节点配置文件不存在: {node_config_path}")
+        loaded = loads_yaml_or_json(explicit.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            node_cfg_data = loaded
+    elif env_cfg:
+        explicit_env = Path(env_cfg).expanduser()
+        if not explicit_env.is_file():
+            raise FileNotFoundError(f"环境变量 COLLECTOR_HUB_CONFIG 指定的配置文件不存在: {env_cfg}")
+        loaded = loads_yaml_or_json(explicit_env.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            node_cfg_data = loaded
+    else:
+        for candidate in (
+            root / "registry" / "node.local.yaml",
+            root / "registry" / "node.local.json",
+        ):
+            if candidate.is_file():
+                loaded = loads_yaml_or_json(candidate.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    node_cfg_data = loaded
+                    break
 
     node_id = (
         node_id_override
@@ -156,6 +195,8 @@ def load_hub_config(
         or str(node_cfg_data.get("node_id") or "").strip()
         or ("win-cn" if sys.platform.startswith("win") else "mac-intl")
     )
+    if not _NODE_ID_RE.match(node_id):
+        raise ValueError(f"非法节点标识: {node_id}")
 
     timezone = (
         os.environ.get("COLLECTOR_TIMEZONE")
@@ -184,6 +225,10 @@ def load_hub_config(
             "state_root 包含非法控制字符（如 \\n/\\r/\\t）；Windows 路径请在 YAML 中使用单引号 'C:\\...' 或正斜杠 C:/..."
         )
     state_root = Path(raw_state).expanduser().resolve() if raw_state else default_state_root()
+    if deliverable_root is not None and (
+        _is_within(state_root, deliverable_root) or _is_within(deliverable_root, state_root)
+    ):
+        raise ValueError("state_root 不得与 deliverable_root 重叠，避免私有运行态同步至 OneDrive")
 
     schedule = dict(node_cfg_data.get("schedule") or {})
     if os.environ.get("COLLECTOR_SCHEDULE_TIME"):

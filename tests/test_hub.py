@@ -1,11 +1,15 @@
+import errno
 import io
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 from hub.adapters import build_invocation, normalize_output
@@ -13,9 +17,9 @@ from hub.aggregator import aggregate_all
 from hub.catalog import merge_unified_catalog, scan_platform_catalog
 from hub.cli import main as cli_main
 from hub.config import CollectorSpec, load_hub_config
-from hub.redact import redact_text
+from hub.redact import redact_command, redact_text, redact_value
 from hub.runner import run_node_pipeline
-from hub.runtime import NodeRunLock
+from hub.runtime import NodeRunLock, append_jsonl_durable, atomic_write_text
 from hub.vpn_gate import check_vpn_gate
 from hub.yaml_lite import loads_yaml_or_json
 
@@ -567,6 +571,1108 @@ class TestRunnerCatalogAndAggregator(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["exit_code"], 50)
         self.assertEqual(payload["status"], "invalid")
+
+
+class TestPhase1Fixes(unittest.TestCase):
+    def test_p0_01_zhihu_dry_run_downgrades_to_readonly_status(self):
+        cfg = load_hub_config(repo_root=REPO_ROOT, node_id_override="win-cn")
+        zhihu_spec = next(c for c in cfg.collectors if c.id == "zhihu")
+        source_dir = cfg.resolve_collector_source(zhihu_spec)
+        self.assertIsNotNone(source_dir)
+
+        inv_dry = build_invocation(cfg, zhihu_spec, source_dir, "sync", dry_run=True)
+        self.assertIn("status", inv_dry.command)
+        self.assertNotIn("sync", inv_dry.command)
+        self.assertNotIn("--dry-run", inv_dry.command)
+
+        inv_real = build_invocation(cfg, zhihu_spec, source_dir, "sync", dry_run=False)
+        self.assertIn("sync", inv_real.command)
+        self.assertIn("--json", inv_real.command)
+
+    def test_p0_02_invalid_or_empty_json_never_marks_ok_or_daily_lock(self):
+        for adapter_id in ("wechat", "xhs", "generic_v2"):
+            spec = _make_spec(adapter_id if adapter_id != "generic_v2" else "demo", adapter_id)
+            norm = normalize_output(spec, "sync", 0, "", "")
+            self.assertEqual(norm.exit_code, 53)
+            self.assertEqual(norm.status, "provider_error")
+
+            norm_bad = normalize_output(spec, "sync", 0, "not-json-output", "")
+            self.assertEqual(norm_bad.exit_code, 53)
+            self.assertEqual(norm_bad.status, "provider_error")
+
+        xhs_spec = _make_spec("xhs", "xhs")
+        mismatch = normalize_output(
+            xhs_spec,
+            "sync",
+            53,
+            json.dumps({"exit_code": 0, "code": "OK", "metrics": {}}),
+            "",
+        )
+        self.assertEqual(mismatch.exit_code, 53)
+        self.assertEqual(mismatch.status, "provider_error")
+
+        generic_spec = _make_spec("youtube", "generic_v2", node="mac-intl")
+        bad_status = normalize_output(
+            generic_spec,
+            "sync",
+            0,
+            json.dumps({"status": "invented_status", "metrics": {}}),
+            "",
+        )
+        self.assertEqual(bad_status.exit_code, 53)
+        self.assertEqual(bad_status.status, "provider_error")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            deliverable.mkdir(parents=True, exist_ok=True)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+
+            def empty_stdout_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            res = run_node_pipeline(
+                cfg,
+                action="sync",
+                platforms=["wechat"],
+                skip_catalog=True,
+                skip_jitter=True,
+                subprocess_run=empty_stdout_run,
+            )
+            self.assertEqual(res["exit_code"], 53)
+            self.assertFalse(res["ok"])
+            locks = list((state_dir / "locks").glob("done_win-cn_wechat_*.json"))
+            self.assertEqual(locks, [])
+
+    def test_p0_03_redaction_covers_prefixed_keys_split_flags_and_error_bundles(self):
+        raw = (
+            "Bearer standalone_tok_12345\n"
+            '{"zhihu_access_secret": "zh_sec_999", "x_api_token": "x_tok_888"}\n'
+            "https://example.com/?custom_session_token=q_tok_777&ok=1"
+        )
+        masked_text = redact_text(raw)
+        for secret in ("standalone_tok_12345", "zh_sec_999", "x_tok_888", "q_tok_777"):
+            self.assertNotIn(secret, masked_text)
+        self.assertIn("ok=1", masked_text)
+
+        masked_cmd = redact_command(
+            ["python", "--token", "split_secret_111", "--api-key=eq_secret_222", "--profile", "default"]
+        )
+        self.assertEqual(
+            masked_cmd,
+            ["python", "--token", "[REDACTED]", "--api-key=[REDACTED]", "--profile", "default"],
+        )
+
+        nested = redact_value(
+            {
+                "access_token": "nested_tok_333",
+                "nested": {"provider_secret": "nested_sec_444", "safe": "Bearer inline_555"},
+            }
+        )
+        self.assertEqual(nested["access_token"], "[REDACTED]")
+        self.assertEqual(nested["nested"]["provider_secret"], "[REDACTED]")
+        self.assertNotIn("inline_555", nested["nested"]["safe"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            deliverable.mkdir(parents=True, exist_ok=True)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+
+            def leaky_fail(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    53,
+                    stdout='{"x_api_token": "leak_stdout_111"}',
+                    stderr="Bearer leak_stderr_222",
+                )
+
+            res = run_node_pipeline(
+                cfg,
+                action="sync",
+                platforms=["wechat"],
+                skip_catalog=True,
+                skip_jitter=True,
+                subprocess_run=leaky_fail,
+            )
+            self.assertEqual(res["exit_code"], 53)
+            bundles = list(
+                (deliverable / "02-运行摘要" / "内容采集" / "ops" / "nodes" / "win-cn" / "errors").glob("*.json")
+            )
+            self.assertEqual(len(bundles), 1)
+            bundle_text = bundles[0].read_text(encoding="utf-8")
+            self.assertNotIn("leak_stdout_111", bundle_text)
+            self.assertNotIn("leak_stderr_222", bundle_text)
+
+    def test_p1_01_dry_run_isolated_from_runs_profile_and_aggregator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            deliverable.mkdir(parents=True, exist_ok=True)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+
+            def ok_sync(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"status": "ok", "code": "OK", "metrics": {"new": 9}}),
+                    stderr="",
+                )
+
+            dry_res = run_node_pipeline(
+                cfg,
+                action="sync",
+                platforms=["wechat"],
+                dry_run=True,
+                skip_catalog=True,
+                skip_jitter=True,
+                subprocess_run=ok_sync,
+            )
+            self.assertEqual(dry_res["exit_code"], 0)
+            self.assertTrue(dry_res["runs"][0]["dry_run"])
+            runs_dir = deliverable / "02-运行摘要" / "内容采集" / "ops" / "runs" / "win-cn"
+            self.assertFalse(runs_dir.exists() and list(runs_dir.glob("*.jsonl")))
+            profile_path = deliverable / "02-运行摘要" / "内容采集" / "ops" / "nodes" / "win-cn" / "node_profile.json"
+            self.assertFalse(profile_path.exists())
+
+            # 防御性校验：即使历史流水中已混入 dry_run=true 记录，aggregator 也必须忽略
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            now = datetime(2026, 12, 11, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            month_file = runs_dir / "2026-12.jsonl"
+            real_fail = {
+                "schema_version": "ops-run/v1",
+                "run_id": "real_fail_1",
+                "node_id": "win-cn",
+                "platform": "wechat",
+                "region": "cn",
+                "action": "sync",
+                "dry_run": False,
+                "started_at": now.isoformat(),
+                "finished_at": now.isoformat(),
+                "duration_sec": 1.0,
+                "status": "provider_error",
+                "exit_code": 53,
+                "metrics": {},
+            }
+            fake_dry = {
+                "schema_version": "ops-run/v1",
+                "run_id": "dry_ok_2",
+                "node_id": "win-cn",
+                "platform": "wechat",
+                "region": "cn",
+                "action": "sync",
+                "dry_run": True,
+                "started_at": (now + timedelta(minutes=5)).isoformat(),
+                "finished_at": (now + timedelta(minutes=5)).isoformat(),
+                "duration_sec": 0.5,
+                "status": "ok",
+                "exit_code": 0,
+                "metrics": {"fetched_new": 50},
+            }
+            month_file.write_text(
+                json.dumps(real_fail) + "\n" + json.dumps(fake_dry) + "\n",
+                encoding="utf-8",
+            )
+            mac_cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="mac-intl",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+            agg = aggregate_all(mac_cfg, now=now, write_weekly=True)
+            snap = json.loads((deliverable / agg["snapshot_rel_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(snap["platforms"]["wechat"]["last_status"], "provider_error")
+            self.assertEqual(snap["platforms"]["wechat"]["today_new"], 0)
+            self.assertEqual(snap["overall_health"], "red")
+
+    def test_p1_02_missing_explicit_config_and_formal_sync_deliverable_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does_not_exist.yaml"
+            with self.assertRaises(FileNotFoundError):
+                load_hub_config(repo_root=REPO_ROOT, node_config_path=missing)
+
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                code = cli_main(["--config", str(missing), "doctor"])
+            self.assertEqual(code, 50)
+
+            cfg_no_root = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                state_root_override=str(Path(tmp) / "state"),
+            )
+            cfg_no_root.deliverable_root = None
+            with self.assertRaises(ValueError):
+                run_node_pipeline(cfg_no_root, action="sync", platforms=["wechat"], dry_run=False)
+
+    def test_p1_05_wechat_lock_busy_maps_to_12(self):
+        spec = _make_spec("wechat", "wechat")
+        busy = normalize_output(
+            spec,
+            "sync",
+            30,
+            json.dumps({"status": "blocked", "code": "LOCK_BUSY", "message": "already running"}),
+            "",
+        )
+        self.assertEqual(busy.exit_code, 12)
+        self.assertEqual(busy.status, "lock_busy")
+        self.assertIsNone(busy.action_required)
+
+        blocked = normalize_output(
+            spec,
+            "sync",
+            30,
+            json.dumps({"status": "blocked", "code": "CAPTCHA_GATE", "message": "blocked"}),
+            "",
+        )
+        self.assertEqual(blocked.exit_code, 30)
+        self.assertEqual(blocked.status, "blocked")
+        self.assertIsNotNone(blocked.action_required)
+
+    def test_p1_06_zhihu_backlog_maps_to_partial_and_skips_daily_lock(self):
+        zhihu_spec = _make_spec("zhihu", "zhihu")
+        sync_backlog = normalize_output(
+            zhihu_spec,
+            "sync",
+            0,
+            json.dumps({"ok": True, "processed": 30, "pending_left": 5, "known_count": 100}),
+            "",
+        )
+        self.assertEqual(sync_backlog.exit_code, 40)
+        self.assertEqual(sync_backlog.status, "partial")
+        self.assertEqual(sync_backlog.metrics["pending_queue"], 5)
+
+        report_backlog = normalize_output(
+            zhihu_spec,
+            "report",
+            0,
+            json.dumps({"ok": True, "known_count": 100, "pending_count": 5}),
+            "",
+        )
+        self.assertEqual(report_backlog.exit_code, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            deliverable.mkdir(parents=True, exist_ok=True)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+
+            def zhihu_partial_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"ok": True, "processed": 30, "pending_left": 4, "known_count": 80}),
+                    stderr="",
+                )
+
+            res = run_node_pipeline(
+                cfg,
+                action="sync",
+                platforms=["zhihu"],
+                skip_catalog=True,
+                skip_jitter=True,
+                subprocess_run=zhihu_partial_run,
+            )
+            self.assertEqual(res["exit_code"], 40)
+            locks = list((state_dir / "locks").glob("done_win-cn_zhihu_*.json"))
+            self.assertEqual(locks, [])
+
+
+class TestPhase2Fixes(unittest.TestCase):
+    def test_p1_08_partial_read_error_manifest_and_missing_shards_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            art_dir = deliverable / "01-采集产物" / "公众号" / "文章类"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            (art_dir / "a.md").write_text("---\ntitle: 文章A\n---\n正文A\n", encoding="utf-8")
+            (art_dir / "b.md").write_text("---\ntitle: 文章B\n---\n正文B\n", encoding="utf-8")
+
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+            spec = _make_spec("wechat", "wechat")
+            spec.deliverable_rel_path = "01-采集产物/公众号"
+
+            res_ok = scan_platform_catalog(cfg, spec)
+            self.assertTrue(res_ok["complete"])
+            self.assertEqual(res_ok["indexed_items"], 2)
+            manifest_path = deliverable / res_ok["manifest_rel_path"]
+            self.assertTrue(manifest_path.is_file())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["item_count"], 2)
+            self.assertTrue(manifest["complete"])
+
+            orig_build = __import__("hub.catalog", fromlist=["build_catalog_item"]).build_catalog_item
+
+            def partial_fail(s, md_path, root):
+                if md_path.name == "b.md":
+                    raise OSError("onedrive placeholder unreadable")
+                return orig_build(s, md_path, root)
+
+            with mock.patch("hub.catalog.build_catalog_item", side_effect=partial_fail):
+                res_partial = scan_platform_catalog(cfg, spec)
+            self.assertTrue(res_partial["preserved_existing"])
+            self.assertFalse(res_partial["complete"])
+            self.assertEqual(res_partial["read_errors"], 1)
+
+            # 即使存在冲突副本分片与坏行，merge 仅读取合法分片并统计坏行
+            shards_dir = deliverable / "02-运行摘要" / "内容采集" / "catalog" / "shards" / "win-cn"
+            (shards_dir / "wechat-DESKTOP-ABC.jsonl").write_text(
+                json.dumps({"uid": "wechat:conflict", "platform": "wechat", "collected_at": "2026-12-13T00:00:00+00:00"}) + "\n",
+                encoding="utf-8",
+            )
+            with (shards_dir / "wechat.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write("{corrupt-json-line\n")
+
+            merged = merge_unified_catalog(cfg)
+            self.assertEqual(merged["total_items"], 2)
+            self.assertEqual(merged["corrupt_lines"], 1)
+            self.assertFalse(merged["preserved_existing"])
+
+            # 分片目录暂时不可见时保留既有 unified_catalog.jsonl
+            import shutil
+
+            shutil.rmtree(shards_dir.parent)
+            merged_missing = merge_unified_catalog(cfg)
+            self.assertTrue(merged_missing["preserved_existing"])
+            self.assertEqual(merged_missing["total_items"], 2)
+
+    def test_p1_09_fsync_io_error_propagates_and_durable_jsonl_recovers_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target = tmp_path / "state.json"
+            target.write_text('{"ok": true}\n', encoding="utf-8")
+
+            with mock.patch("hub.runtime.os.fsync", side_effect=OSError(errno.EIO, "disk io error")):
+                with self.assertRaises(OSError):
+                    atomic_write_text(target, '{"ok": false}\n')
+
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": true}\n')
+            leftover_tmps = list(tmp_path.glob(".*.tmp"))
+            self.assertEqual(leftover_tmps, [])
+
+            # 模拟中断留下无换行的半截尾行，append_jsonl_durable 应自动换行保护新记录
+            log_path = tmp_path / "2026-12.jsonl"
+            log_path.write_text('{"run_id": "partial_crash"', encoding="utf-8")
+            append_jsonl_durable(log_path, {"run_id": "recovered_1", "status": "ok"})
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(json.loads(lines[1])["run_id"], "recovered_1")
+
+    def test_p1_10_staged_completion_recovers_catalog_without_rerunning_collector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            art_dir = deliverable / "01-采集产物" / "公众号" / "文章类"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            (art_dir / "a.md").write_text("---\ntitle: 测试文章\n---\n正文\n", encoding="utf-8")
+
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+
+            calls = []
+
+            def ok_wechat(cmd, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"status": "ok", "code": "OK", "metrics": {"new": 1, "total": 1}}),
+                    stderr="",
+                )
+
+            with mock.patch("hub.runner.scan_platform_catalog", side_effect=OSError("catalog io failed")):
+                res1 = run_node_pipeline(
+                    cfg,
+                    action="sync",
+                    platforms=["wechat"],
+                    skip_jitter=True,
+                    subprocess_run=ok_wechat,
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(res1["exit_code"], 52)
+            self.assertFalse(res1["ok"])
+
+            markers = list((state_dir / "locks").glob("done_win-cn_wechat_*.json"))
+            self.assertEqual(len(markers), 1)
+            m1 = json.loads(markers[0].read_text(encoding="utf-8"))
+            self.assertTrue(m1["sync_done"])
+            self.assertTrue(m1["telemetry_written"])
+            self.assertFalse(m1["catalog_done"])
+
+            # 次轮重试：不应再次调用 wechat 子进程，但必须补建 catalog 分片并把 catalog_done 更新为 True
+            res2 = run_node_pipeline(
+                cfg,
+                action="sync",
+                platforms=["wechat"],
+                skip_jitter=True,
+                subprocess_run=ok_wechat,
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(res2["exit_code"], 0)
+            self.assertEqual(len(res2["catalog"]), 1)
+            self.assertEqual(res2["catalog"][0]["indexed_items"], 1)
+            m2 = json.loads(markers[0].read_text(encoding="utf-8"))
+            self.assertTrue(m2["catalog_done"])
+
+    def test_p1_12_and_p1_13_vpn_health_stale_platform_tz_sort_and_clock_skew(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            deliverable.mkdir(parents=True, exist_ok=True)
+
+            mac_cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="mac-intl",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+            # 1) win-cn 三个平台历史成功，但 mac-intl 出现 VPN 门禁熔断 -> 全局应为 red
+            win_runs_dir = deliverable / "02-运行摘要" / "内容采集" / "ops" / "runs" / "win-cn"
+            win_runs_dir.mkdir(parents=True, exist_ok=True)
+            win_records = [
+                {
+                    "schema_version": "ops-run/v1",
+                    "run_id": "w1",
+                    "node_id": "win-cn",
+                    "platform": "wechat",
+                    "region": "cn",
+                    "action": "sync",
+                    "started_at": "2026-12-13T09:00:00+08:00",
+                    "finished_at": "2026-12-13T09:05:00+08:00",
+                    "duration_sec": 5.0,
+                    "status": "ok",
+                    "exit_code": 0,
+                    "metrics": {"fetched_new": 2},
+                },
+                # 同一批跨时区对比：11:00+08:00 (03:00Z) 晚于 09:00+08:00 (01:00Z)，即使文本比较在 +00:00 与 +08:00 混用时可能颠倒
+                {
+                    "schema_version": "ops-run/v1",
+                    "run_id": "z_early_str_late_inst",
+                    "node_id": "win-cn",
+                    "platform": "zhihu",
+                    "region": "cn",
+                    "action": "sync",
+                    "started_at": "2026-12-13T02:00:00+00:00",
+                    "finished_at": "2026-12-13T02:05:00+00:00",
+                    "duration_sec": 5.0,
+                    "status": "ok",
+                    "exit_code": 0,
+                    "metrics": {"fetched_new": 1},
+                },
+                {
+                    "schema_version": "ops-run/v1",
+                    "run_id": "z_earlier_inst_bigger_str",
+                    "node_id": "win-cn",
+                    "platform": "zhihu",
+                    "region": "cn",
+                    "action": "sync",
+                    "started_at": "2026-12-13T09:00:00+08:00",
+                    "finished_at": "2026-12-13T09:05:00+08:00",
+                    "duration_sec": 5.0,
+                    "status": "provider_error",
+                    "exit_code": 53,
+                    "metrics": {},
+                },
+                # 小红书停摆 72 小时，即使节点心跳较新，单平台也应降为 yellow
+                {
+                    "schema_version": "ops-run/v1",
+                    "run_id": "x_stale",
+                    "node_id": "win-cn",
+                    "platform": "xhs",
+                    "region": "cn",
+                    "action": "sync",
+                    "started_at": "2026-12-10T08:00:00+08:00",
+                    "finished_at": "2026-12-10T08:05:00+08:00",
+                    "duration_sec": 5.0,
+                    "status": "ok",
+                    "exit_code": 0,
+                    "metrics": {"fetched_new": 1},
+                },
+            ]
+            (win_runs_dir / "2026-12.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in win_records) + "\n",
+                encoding="utf-8",
+            )
+
+            mac_runs_dir = deliverable / "02-运行摘要" / "内容采集" / "ops" / "runs" / "mac-intl"
+            mac_runs_dir.mkdir(parents=True, exist_ok=True)
+            vpn_fail_rec = {
+                "schema_version": "ops-run/v1",
+                "run_id": "vpn_1",
+                "node_id": "mac-intl",
+                "platform": "vpn_gate",
+                "region": "intl",
+                "action": "vpn_gate",
+                "started_at": "2026-12-13T06:00:00+08:00",
+                "finished_at": "2026-12-13T06:00:02+08:00",
+                "duration_sec": 2.0,
+                "status": "env_unavailable",
+                "exit_code": 11,
+                "message": "出口 IP 位于 CN",
+                "action_required": "请检查 Mac mini 全局 TUN VPN 状态：出口 IP 位于 CN",
+                "metrics": {},
+            }
+            (mac_runs_dir / "2026-12.jsonl").write_text(
+                json.dumps(vpn_fail_rec) + "\n",
+                encoding="utf-8",
+            )
+            # 模拟 mac-intl 节点时间戳超前 (+3h)
+            mac_node_dir = deliverable / "02-运行摘要" / "内容采集" / "ops" / "nodes" / "mac-intl"
+            mac_node_dir.mkdir(parents=True, exist_ok=True)
+            (mac_node_dir / "node_profile.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "node-profile/v1",
+                        "node_id": "mac-intl",
+                        "updated_at": (now + timedelta(hours=3)).isoformat(),
+                        "vpn_gate_last": {"ok": False, "reason": "出口 IP 位于 CN"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            agg = aggregate_all(mac_cfg, now=now)
+            snap = json.loads((deliverable / agg["snapshot_rel_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(snap["overall_health"], "red")
+            # zhihu 真正较晚的记录是 02:05+00:00 (10:05+08:00, status=ok)，不应被 09:05+08:00 覆盖
+            self.assertEqual(snap["platforms"]["zhihu"]["last_status"], "ok")
+            # xhs 超过 48h 未同步应为 yellow
+            self.assertEqual(snap["platforms"]["xhs"]["health"], "yellow")
+            # mac-intl 应标记 clock_skew 且 action_required_items 含 vpn_gate 与 clock_skew
+            self.assertTrue(snap["nodes"]["mac-intl"]["clock_skew"])
+            item_plats = {i["platform"] for i in snap["action_required_items"]}
+            self.assertIn("vpn_gate", item_plats)
+            self.assertIn("clock_skew", item_plats)
+
+
+class TestPhase3Fixes(unittest.TestCase):
+    def test_p1_11_aggregate_and_catalog_locks_plus_non_contention_oserror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            deliverable.mkdir(parents=True, exist_ok=True)
+
+            mac_cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="mac-intl",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+            agg_lock = state_dir / "locks" / "aggregate.lock"
+            with NodeRunLock(agg_lock):
+                busy = aggregate_all(mac_cfg)
+                self.assertEqual(busy["exit_code"], 12)
+                self.assertEqual(busy["status"], "lock_busy")
+
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    code = cli_main(
+                        [
+                            "--node",
+                            "mac-intl",
+                            "--deliverable-root",
+                            str(deliverable),
+                            "--state-root",
+                            str(state_dir),
+                            "aggregate",
+                        ]
+                    )
+                self.assertEqual(code, 12)
+
+            win_lock = state_dir / "locks" / "running_win-cn.lock"
+            with NodeRunLock(win_lock):
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    code = cli_main(
+                        [
+                            "--node",
+                            "win-cn",
+                            "--deliverable-root",
+                            str(deliverable),
+                            "--state-root",
+                            str(state_dir),
+                            "catalog",
+                        ]
+                    )
+                self.assertEqual(code, 12)
+
+            io_lock = state_dir / "locks" / "io_err.lock"
+            with mock.patch("fcntl.flock", side_effect=OSError(errno.EIO, "io failure")):
+                with self.assertRaises(OSError) as ctx:
+                    with NodeRunLock(io_lock):
+                        pass
+                self.assertEqual(ctx.exception.errno, errno.EIO)
+
+    def test_p1_14_vpn_gate_country_normalization_empty_connectivity_and_retry(self):
+        def china_name_fetch(url: str, timeout: float):
+            return 200, json.dumps({"country_code": "China", "ip": "114.114.114.114"})
+
+        res_cn = check_vpn_gate(
+            probe_urls=["https://api.ip.sb/geoip"],
+            blocked_country_codes=["CN"],
+            connectivity_check_urls=["https://www.youtube.com/generate_204"],
+            fetch_fn=china_name_fetch,
+        )
+        self.assertFalse(res_cn.ok)
+        self.assertEqual(res_cn.country_code, "CN")
+
+        def invalid_cc_and_list_fetch(url: str, timeout: float):
+            if "list" in url:
+                return 200, "[]"
+            return 200, json.dumps({"country_code": "UNKNOWN_WORLD"})
+
+        res_bad = check_vpn_gate(
+            probe_urls=["https://list.example/geo", "https://bad.example/geo"],
+            connectivity_check_urls=["https://www.youtube.com/generate_204"],
+            fetch_fn=invalid_cc_and_list_fetch,
+            max_retries=0,
+        )
+        self.assertFalse(res_bad.ok)
+        self.assertEqual(res_bad.exit_code, 11)
+
+        def ok_geo_fetch(url: str, timeout: float):
+            return 200, json.dumps({"country_code": "JP", "ip": "203.0.113.10"})
+
+        res_empty_conn = check_vpn_gate(
+            probe_urls=["https://api.ip.sb/geoip"],
+            connectivity_check_urls=[],
+            fetch_fn=ok_geo_fetch,
+        )
+        self.assertFalse(res_empty_conn.ok)
+        self.assertEqual(res_empty_conn.exit_code, 11)
+
+        attempts = {"probe": 0, "conn": 0}
+
+        def flaky_fetch(url: str, timeout: float):
+            if "ip.sb" in url:
+                attempts["probe"] += 1
+                if attempts["probe"] == 1:
+                    raise TimeoutError("transient")
+                return 200, json.dumps({"country_code": "US", "ip": "198.51.100.8"})
+            attempts["conn"] += 1
+            if attempts["conn"] == 1:
+                return 503, ""
+            return 204, ""
+
+        res_retry = check_vpn_gate(
+            probe_urls=["https://api.ip.sb/geoip"],
+            connectivity_check_urls=["https://www.youtube.com/generate_204"],
+            fetch_fn=flaky_fetch,
+            max_retries=1,
+        )
+        self.assertTrue(res_retry.ok)
+        self.assertEqual(res_retry.exit_code, 0)
+
+    def test_p1_15_timeout_str_bytes_none_and_git_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            deliverable.mkdir(parents=True, exist_ok=True)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+
+            for out_val, err_val in (
+                (None, None),
+                (b"bytes out", b"bytes err"),
+                ("str timeout out", "str timeout err"),
+            ):
+                def timeout_run(cmd, **kwargs):
+                    if cmd and cmd[0] == "git":
+                        raise subprocess.TimeoutExpired(cmd, 5)
+                    raise subprocess.TimeoutExpired(cmd, 10, output=out_val, stderr=err_val)
+
+                with mock.patch("hub.runner.subprocess.run", side_effect=timeout_run):
+                    res = run_node_pipeline(
+                        cfg,
+                        action="doctor",
+                        platforms=["wechat"],
+                        skip_jitter=True,
+                        subprocess_run=timeout_run,
+                    )
+                self.assertEqual(res["exit_code"], 53)
+                self.assertEqual(res["node_profile"]["git_branch"], "unknown")
+                self.assertEqual(res["node_profile"]["git_commit"], "unknown")
+
+
+class TestPhase4RemainingP1(unittest.TestCase):
+    def test_p1_03_path_containment_and_state_deliverable_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            deliverable.mkdir(parents=True, exist_ok=True)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(tmp_path / "state"),
+            )
+
+            bad_src = _make_spec("wechat", "wechat")
+            bad_src.source_rel_path = "../outside_repo"
+            with self.assertRaises(ValueError):
+                cfg.resolve_collector_source(bad_src)
+
+            bad_deliv = _make_spec("wechat", "wechat")
+            bad_deliv.deliverable_rel_path = "../outside_deliverable"
+            with self.assertRaises(ValueError):
+                cfg.resolve_collector_deliverable(bad_deliv)
+
+            with self.assertRaises(ValueError):
+                load_hub_config(
+                    repo_root=REPO_ROOT,
+                    node_id_override="../evil",
+                    deliverable_root_override=str(deliverable),
+                    state_root_override=str(tmp_path / "state"),
+                )
+
+            with self.assertRaises(ValueError):
+                load_hub_config(
+                    repo_root=REPO_ROOT,
+                    node_id_override="win-cn",
+                    deliverable_root_override=str(deliverable),
+                    state_root_override=str(deliverable / "private_state"),
+                )
+
+    def test_p1_04_env_allowlist_isolates_platform_credentials(self):
+        cfg = load_hub_config(repo_root=REPO_ROOT, node_id_override="win-cn")
+        wechat_spec = next(c for c in cfg.collectors if c.id == "wechat")
+        zhihu_spec = next(c for c in cfg.collectors if c.id == "zhihu")
+        wechat_dir = cfg.resolve_collector_source(wechat_spec)
+        zhihu_dir = cfg.resolve_collector_source(zhihu_spec)
+        self.assertIsNotNone(wechat_dir)
+        self.assertIsNotNone(zhihu_dir)
+
+        injected = {
+            "WECHAT_COLLECTOR_FEEDS": "{}",
+            "ZHIHU_ACCESS_SECRET": "zh_sec_only",
+            "AWS_SECRET_ACCESS_KEY": "aws_unrelated_secret",
+        }
+        with mock.patch.dict(os.environ, injected, clear=False):
+            inv_wc = build_invocation(cfg, wechat_spec, wechat_dir, "doctor")
+            inv_zh = build_invocation(cfg, zhihu_spec, zhihu_dir, "doctor")
+
+        self.assertIn("WECHAT_COLLECTOR_FEEDS", inv_wc.env)
+        self.assertNotIn("ZHIHU_ACCESS_SECRET", inv_wc.env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", inv_wc.env)
+
+        self.assertIn("ZHIHU_ACCESS_SECRET", inv_zh.env)
+        self.assertNotIn("WECHAT_COLLECTOR_FEEDS", inv_zh.env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", inv_zh.env)
+
+    def test_p1_07_root_schema_oneof_and_invalid_run_record_filtered(self):
+        schema = json.loads(
+            (REPO_ROOT / "contracts" / "telemetry_ops.schema.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("oneOf", schema)
+        refs = {entry.get("$ref") for entry in schema["oneOf"]}
+        self.assertEqual(
+            refs,
+            {
+                "#/$defs/run_record",
+                "#/$defs/node_profile",
+                "#/$defs/error_bundle",
+                "#/$defs/latest_status",
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            runs_dir = deliverable / "02-运行摘要" / "内容采集" / "ops" / "runs" / "win-cn"
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            valid_rec = {
+                "schema_version": "ops-run/v1",
+                "run_id": "ok_1",
+                "node_id": "win-cn",
+                "platform": "wechat",
+                "region": "cn",
+                "action": "sync",
+                "started_at": now.isoformat(),
+                "finished_at": now.isoformat(),
+                "duration_sec": 1.0,
+                "status": "ok",
+                "exit_code": 0,
+                "metrics": {"fetched_new": 3},
+            }
+            bad_schema_rec = {
+                **valid_rec,
+                "run_id": "bad_1",
+                "schema_version": "ops-run/v999",
+                "metrics": {"fetched_new": 999},
+            }
+            bad_status_rec = {
+                **valid_rec,
+                "run_id": "bad_2",
+                "status": "bogus_status",
+                "metrics": {"fetched_new": 888},
+            }
+            (runs_dir / "2026-12.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in (valid_rec, bad_schema_rec, bad_status_rec)) + "\n",
+                encoding="utf-8",
+            )
+            mac_cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="mac-intl",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+            agg = aggregate_all(mac_cfg, now=now)
+            snap = json.loads((deliverable / agg["snapshot_rel_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(snap["platforms"]["wechat"]["today_new"], 3)
+
+    def test_p1_18_ci_workflow_and_macos_script_syntax(self):
+        ci_file = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci_file.is_file())
+        if not sys.platform.startswith("win"):
+            proc = subprocess.run(
+                ["bash", "-n", str(REPO_ROOT / "deploy" / "macos" / "install_launchd.sh")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_p1_19_zhihu_isolated_config_and_init_overwrite_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                state_root_override=str(tmp_path / "state"),
+            )
+            zhihu_spec = next(c for c in cfg.collectors if c.id == "zhihu")
+            zhihu_dir = cfg.resolve_collector_source(zhihu_spec)
+            self.assertIsNotNone(zhihu_dir)
+
+            inv = build_invocation(cfg, zhihu_spec, zhihu_dir, "doctor")
+            expected_cfg = str(cfg.state_root / "profiles" / "zhihu" / "config.json")
+            self.assertIn("--config", inv.command)
+            idx = inv.command.index("--config")
+            self.assertEqual(inv.command[idx + 1], expected_cfg)
+
+            zhihu_src = str(zhihu_dir / "src")
+            added = False
+            if zhihu_src not in sys.path:
+                sys.path.insert(0, zhihu_src)
+                added = True
+            try:
+                from zhihu_sync_cli.cli import main as zhihu_main
+
+                conf_path = tmp_path / "zhihu_conf.json"
+                out_dir = tmp_path / "out"
+                st_dir = tmp_path / "st"
+
+                buf1 = io.StringIO()
+                with redirect_stdout(buf1):
+                    rc1 = zhihu_main(
+                        ["--config", str(conf_path), "init", "--output-dir", str(out_dir), "--state-dir", str(st_dir), "--json"]
+                    )
+                self.assertEqual(rc1, 0)
+                self.assertTrue(conf_path.is_file())
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = zhihu_main(
+                        ["--config", str(conf_path), "init", "--output-dir", str(out_dir), "--state-dir", str(st_dir), "--json"]
+                    )
+                self.assertEqual(rc2, 2)
+
+                buf3 = io.StringIO()
+                with redirect_stdout(buf3):
+                    rc3 = zhihu_main(
+                        ["--config", str(conf_path), "init", "--force", "--output-dir", str(out_dir), "--state-dir", str(st_dir), "--json"]
+                    )
+                self.assertEqual(rc3, 0)
+            finally:
+                if added and zhihu_src in sys.path:
+                    sys.path.remove(zhihu_src)
+
+
+class TestPhase5P2Optimizations(unittest.TestCase):
+    def test_p2_01_yaml_rejects_duplicate_keys_and_bad_indentation(self):
+        with self.assertRaises(ValueError):
+            loads_yaml_or_json("node_id: win-cn\nnode_id: mac-intl\n")
+        with self.assertRaises(ValueError):
+            loads_yaml_or_json("a: 1\n  b: 2\nc: 3\n")
+        # 确认真实注册表与模板仍严格通过解析
+        for rel in ("collectors.yaml", "node.example.yaml", "layout_map.example.yaml"):
+            parsed = loads_yaml_or_json((REPO_ROOT / "registry" / rel).read_text(encoding="utf-8"))
+            self.assertIsInstance(parsed, dict)
+
+    def test_p2_03_explicit_frontmatter_and_nonempty_section_checks(self):
+        from hub.catalog import build_catalog_item
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            art_dir = deliverable / "01-采集产物" / "公众号" / "文章类"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            spec = _make_spec("wechat", "wechat")
+            spec.deliverable_rel_path = "01-采集产物/公众号"
+
+            long_summary_only = art_dir / "summary_only.md"
+            long_summary_only.write_text(
+                "---\ntitle: 长摘要\nfull_text: false\n---\n\n## 核心总结\n\n## 正文\n" + ("摘要文字。" * 40),
+                encoding="utf-8",
+            )
+            item1 = build_catalog_item(spec, long_summary_only, deliverable)
+            self.assertFalse(item1["completeness"]["has_fulltext"])
+            self.assertFalse(item1["completeness"]["has_summary"])
+
+            with_summary = art_dir / "with_summary.md"
+            with_summary.write_text(
+                "---\ntitle: 含真实总结\n---\n\n## 核心总结\n这里是实际总结正文。\n",
+                encoding="utf-8",
+            )
+            item2 = build_catalog_item(spec, with_summary, deliverable)
+            self.assertTrue(item2["completeness"]["has_summary"])
+
+    def test_p2_04_xhs_report_service_real_fields_mapping(self):
+        xhs_spec = _make_spec("xhs", "xhs")
+        norm = normalize_output(
+            xhs_spec,
+            "report",
+            0,
+            json.dumps(
+                {
+                    "exit_code": 0,
+                    "code": "OK",
+                    "metrics": {
+                        "collection": {"active": 12},
+                        "quality": {"done": 9, "pending": 3},
+                        "backlog": {"video": 2, "image": 1},
+                        "budget": {"used_calls": 7},
+                    },
+                }
+            ),
+            "",
+        )
+        self.assertEqual(norm.metrics["total_archived"], 9)
+        self.assertEqual(norm.metrics["quota_used"], 7)
+        self.assertEqual(norm.metrics["pending_queue"], 3)
+
+    def test_p2_05_doctor_timestamp_and_error_bundle_truncation_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            deliverable.mkdir(parents=True, exist_ok=True)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+
+            def doc_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"status": "ok"}), stderr="")
+
+            res_doc = run_node_pipeline(
+                cfg, action="doctor", platforms=["wechat"], skip_jitter=True, subprocess_run=doc_run
+            )
+            self.assertTrue(res_doc["node_profile"]["collectors"]["wechat"]["last_doctor_at"])
+
+            def big_fail(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    cmd, 53, stdout="A" * 5000, stderr="B" * 9000
+                )
+
+            run_node_pipeline(
+                cfg,
+                action="sync",
+                platforms=["wechat"],
+                skip_catalog=True,
+                skip_jitter=True,
+                subprocess_run=big_fail,
+            )
+            bundles = list(
+                (deliverable / "02-运行摘要" / "内容采集" / "ops" / "nodes" / "win-cn" / "errors").glob("*.json")
+            )
+            self.assertEqual(len(bundles), 1)
+            bundle = json.loads(bundles[0].read_text(encoding="utf-8"))
+            self.assertTrue(bundle["stdout_truncated"])
+            self.assertTrue(bundle["stderr_truncated"])
+
+    def test_p2_07_invalid_platform_rejected_with_exit_50(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            deliverable.mkdir(parents=True, exist_ok=True)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(tmp_path / "state"),
+            )
+            with self.assertRaises(ValueError):
+                run_node_pipeline(cfg, action="doctor", platforms=["nonexistent_platform"])
+
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                code = cli_main(
+                    [
+                        "--node",
+                        "win-cn",
+                        "--deliverable-root",
+                        str(deliverable),
+                        "--state-root",
+                        str(tmp_path / "state"),
+                        "catalog",
+                        "--platform",
+                        "nonexistent_platform",
+                    ]
+                )
+            self.assertEqual(code, 50)
 
 
 if __name__ == "__main__":

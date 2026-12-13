@@ -246,4 +246,4 @@ collector-hub 是一个**工程质量优秀、架构设计完整、安全意识�
 **审计完成时间**：2026-12-13 01:37  
 **审计方法论**：EGM (Elephant-Goldfish Model)  
 **审计执行者**：DeepSeek Harness (lead + egm-auditor subagent)  
-**审计工具**：EGM 插件 v0.2.0（/Users/apollo/.agents/plugins/egm）
+**审计工具**：EGM 插件 v0.2.0（<HOME>/.agents/plugins/egm）

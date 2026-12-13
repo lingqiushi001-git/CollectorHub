@@ -70,24 +70,30 @@ cp registry/node.example.yaml registry/node.local.yaml
    ```
 2. **完成首次初始化与登录/接管**（注意注入对应隔离状态目录）：
    - **微信公众号（`wechat`）**：配置 `WECHAT_COLLECTOR_HOME=%LOCALAPPDATA%\collector-hub\profiles\wechat` 与 `WECHAT_COLLECTOR_DATA_DIR=<90-自动运行>\01-采集产物\公众号`，执行 `init`、`subscribe add`（及存量 `import-legacy`）。
-   - **知乎（`zhihu`）**：配置用户环境变量 `ZHIHU_ACCESS_SECRET`，使用 `--state-dir %LOCALAPPDATA%\collector-hub\profiles\zhihu --output-dir <90-自动运行>\01-采集产物\知乎` 执行 `init` 与 `login`。
+   - **知乎（`zhihu`）**：配置用户环境变量 `ZHIHU_ACCESS_SECRET`，务必显式传入独立配置文件 `--config %LOCALAPPDATA%\collector-hub\profiles\zhihu\config.json --state-dir %LOCALAPPDATA%\collector-hub\profiles\zhihu --output-dir <90-自动运行>\01-采集产物\知乎` 执行 `init` 与 `login`（若需覆盖既有配置须加 `--force`）。
    - **小红书（`xhs`）**：配置 `XHS_HOME=%LOCALAPPDATA%\collector-hub\profiles\xhs`、`XHS_OUTPUT_DIR=<90-自动运行>\01-采集产物\小红书`、`XHS_LAYOUT=custom`（并在配置中映射存量四路径）及 `XHS_LLM_*`，依次执行 `init` -> `repair --what reconcile --apply` -> `auth login`。
 
 ### 步骤 C：首跑验收与注册定时任务
 1. **方式一（零安装直接运行）**：在仓库根目录执行 `PYTHONPATH=src python3 -B -m hub ...`。
 2. **方式二（可编辑安装 CLI）**：执行 `python3 -m pip install -e .` 后可直接运行 `collector-hub ...`。
 
-**首跑验收**：
-```bash
-# win-cn 首跑检查与预演
-PYTHONPATH=src python3 -B -m hub --node win-cn doctor
-PYTHONPATH=src python3 -B -m hub --node win-cn run --action sync --dry-run
+**首跑验收（按端复制）**：
+- **Windows (`win-cn`, PowerShell)**：
+  ```powershell
+  $env:PYTHONPATH = "src"
+  python -B -m hub --node win-cn doctor
+  python -B -m hub --node win-cn run --action sync --dry-run
+  ```
+  > 注：`zhihu` 的 Hub `--dry-run` 预演已降级为只读 `status --json`，不会修改台账与队列状态。
 
-# mac-intl 首跑（同步共享配置 + 校验 VPN + 汇总日报）
-PYTHONPATH=src python3 -B -m hub --node mac-intl init-shared-config
-PYTHONPATH=src python3 -B -m hub --node mac-intl vpn-check
-PYTHONPATH=src python3 -B -m hub --node mac-intl aggregate
-```
+- **macOS (`mac-intl`, Bash/Zsh)**：
+  ```bash
+  PYTHONPATH=src python3 -B -m hub --node mac-intl init-shared-config
+  PYTHONPATH=src python3 -B -m hub --node mac-intl vpn-check
+  PYTHONPATH=src python3 -B -m hub --node mac-intl aggregate
+  ```
+
+**常见退出码速查**：`0` 成功/无新增、`10` 需重新登录授权、`11` 环境或 VPN 门禁未就绪、`12` 锁忙跳过、`40` 部分成功/仍有积压、`50` 配置或 `--platform` 参数非法、`52` 持久化写入失败、`53` 采集器协议或未知异常。
 
 **注册定时任务**：
 - **Windows (`win-cn`)**：使用包装脚本隔离环境变量并记录日志到 `%LOCALAPPDATA%\collector-hub\logs\`：

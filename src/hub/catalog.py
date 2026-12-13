@@ -12,10 +12,10 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import CollectorSpec, HubConfig
-from .runtime import atomic_write_text
+from .runtime import atomic_write_json, atomic_write_text
 from .yaml_lite import loads_yaml_or_json
 
 _LEDGER_SKIP_NAMES = {
@@ -28,6 +28,19 @@ _LEDGER_SKIP_NAMES = {
 
 _URL_RE = re.compile(r"https?://[^\s)\"'>]+")
 _MD_LINK_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+_VALID_SHARD_RE = re.compile(r"^[a-z0-9_]+\.jsonl$")
+
+
+def _parse_collected_ts(ts: Any) -> datetime:
+    if not isinstance(ts, str) or not ts.strip():
+        return datetime.min.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _parse_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
@@ -109,6 +122,31 @@ def _extract_local_media(
     return media_paths
 
 
+def _coerce_explicit_bool(val: Any) -> Optional[bool]:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return None
+
+
+def _has_nonempty_section(body: str, headings: Tuple[str, ...]) -> bool:
+    lines = body.splitlines()
+    for idx, line in enumerate(lines):
+        if line.strip() in headings:
+            for sub in lines[idx + 1 :]:
+                s = sub.strip()
+                if s.startswith("## "):
+                    break
+                if s:
+                    return True
+    return False
+
+
 def build_catalog_item(
     spec: CollectorSpec, md_path: Path, deliverable_root: Path
 ) -> Dict[str, Any]:
@@ -142,22 +180,28 @@ def build_catalog_item(
     tags_raw = fm.get("tags") or fm.get("collections") or []
     tags = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
 
-    has_transcript = bool(
-        fm.get("has_transcript")
-        or ("逐字稿" in rel_md)
-        or ("## 逐字稿" in body)
-        or ("## 视频逐字稿" in body)
+    explicit_transcript = _coerce_explicit_bool(fm.get("has_transcript"))
+    has_transcript = (
+        explicit_transcript
+        if explicit_transcript is not None
+        else (("逐字稿" in rel_md) or _has_nonempty_section(body, ("## 逐字稿", "## 视频逐字稿")))
     )
-    has_summary = bool(
-        fm.get("has_summary")
-        or ("## 核心总结" in body)
-        or ("## 总结" in body)
-        or ("## 摘要" in body)
+    explicit_summary = _coerce_explicit_bool(fm.get("has_summary"))
+    has_summary = (
+        explicit_summary
+        if explicit_summary is not None
+        else _has_nonempty_section(body, ("## 核心总结", "## 总结", "## 摘要"))
     )
     media_paths = _extract_local_media(body, md_path, deliverable_root)
     cover = media_paths[0] if media_paths else None
     word_count = len(re.sub(r"\s+", "", body))
-    has_fulltext = word_count >= 120
+    if "has_fulltext" in fm:
+        explicit_fulltext = _coerce_explicit_bool(fm.get("has_fulltext"))
+    elif "full_text" in fm:
+        explicit_fulltext = _coerce_explicit_bool(fm.get("full_text"))
+    else:
+        explicit_fulltext = None
+    has_fulltext = explicit_fulltext if explicit_fulltext is not None else (word_count >= 120)
 
     return {
         "schema_version": "catalog-item/v1",
@@ -189,19 +233,24 @@ def build_catalog_item(
 
 
 def scan_platform_catalog(cfg: HubConfig, spec: CollectorSpec) -> Dict[str, Any]:
-    """扫描单个平台的交付物目录并原子写出本节点分片 JSONL。"""
+    """扫描单个平台的交付物目录并原子写出本节点分片 JSONL 及完整性清单。"""
     if cfg.deliverable_root is None:
         raise ValueError("deliverable_root 尚未配置，无法构建内容资产索引")
     platform_dir = cfg.resolve_collector_deliverable(spec)
     shard_path = cfg.node_catalog_shards_dir(spec.node) / f"{spec.id}.jsonl"
+    manifest_path = shard_path.with_suffix(".manifest.json")
+    shard_rel = shard_path.relative_to(cfg.deliverable_root).as_posix()
+    manifest_rel = manifest_path.relative_to(cfg.deliverable_root).as_posix()
 
     if not platform_dir.is_dir():
         return {
             "platform": spec.id,
             "indexed_items": 0,
             "read_errors": 0,
+            "complete": False,
             "preserved_existing": shard_path.is_file(),
-            "shard_rel_path": shard_path.relative_to(cfg.deliverable_root).as_posix(),
+            "shard_rel_path": shard_rel,
+            "manifest_rel_path": manifest_rel,
         }
 
     items: List[Dict[str, Any]] = []
@@ -216,23 +265,42 @@ def scan_platform_catalog(cfg: HubConfig, spec: CollectorSpec) -> Dict[str, Any]
         except OSError:
             read_errors += 1
 
-    if not items and shard_path.is_file() and shard_path.stat().st_size > 0:
+    has_existing = shard_path.is_file() and shard_path.stat().st_size > 0
+    if has_existing and (not items or read_errors > 0):
         return {
             "platform": spec.id,
-            "indexed_items": 0,
+            "indexed_items": len(items),
             "read_errors": read_errors,
+            "complete": False,
             "preserved_existing": True,
-            "shard_rel_path": shard_path.relative_to(cfg.deliverable_root).as_posix(),
+            "shard_rel_path": shard_rel,
+            "manifest_rel_path": manifest_rel,
         }
 
     lines = [json.dumps(item, ensure_ascii=False) for item in items]
-    atomic_write_text(shard_path, ("\n".join(lines) + "\n") if lines else "")
+    payload_text = ("\n".join(lines) + "\n") if lines else ""
+    atomic_write_text(shard_path, payload_text)
+    atomic_write_json(
+        manifest_path,
+        {
+            "schema_version": "catalog-shard-manifest/v1",
+            "node_id": spec.node,
+            "platform": spec.id,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "item_count": len(items),
+            "read_errors": read_errors,
+            "complete": read_errors == 0,
+            "sha256": hashlib.sha256(payload_text.encode("utf-8")).hexdigest(),
+        },
+    )
     return {
         "platform": spec.id,
         "indexed_items": len(items),
         "read_errors": read_errors,
+        "complete": read_errors == 0,
         "preserved_existing": False,
-        "shard_rel_path": shard_path.relative_to(cfg.deliverable_root).as_posix(),
+        "shard_rel_path": shard_rel,
+        "manifest_rel_path": manifest_rel,
     }
 
 
@@ -244,8 +312,13 @@ def merge_unified_catalog(cfg: HubConfig) -> Dict[str, Any]:
     unified_path = cfg.catalog_root / "unified_catalog.jsonl"
 
     by_uid: Dict[str, Dict[str, Any]] = {}
+    corrupt_lines = 0
+    shards_read = 0
     if shards_root.is_dir():
         for shard_file in sorted(shards_root.rglob("*.jsonl")):
+            if not _VALID_SHARD_RE.match(shard_file.name):
+                continue
+            shards_read += 1
             for line in shard_file.read_text(encoding="utf-8", errors="replace").splitlines():
                 stripped = line.strip()
                 if not stripped:
@@ -253,18 +326,41 @@ def merge_unified_catalog(cfg: HubConfig) -> Dict[str, Any]:
                 try:
                     item = json.loads(stripped)
                 except json.JSONDecodeError:
+                    corrupt_lines += 1
+                    continue
+                if not isinstance(item, dict):
+                    corrupt_lines += 1
                     continue
                 uid = str(item.get("uid") or "")
                 if uid:
-                    by_uid[uid] = item
+                    prev = by_uid.get(uid)
+                    if prev is None or _parse_collected_ts(item.get("collected_at")) >= _parse_collected_ts(
+                        prev.get("collected_at")
+                    ):
+                        by_uid[uid] = item
 
-    ordered = sorted(
-        by_uid.values(),
-        key=lambda x: str(x.get("collected_at") or ""),
-        reverse=True,
-    )
-    lines = [json.dumps(item, ensure_ascii=False) for item in ordered]
-    atomic_write_text(unified_path, ("\n".join(lines) + "\n") if lines else "")
+    preserved_existing = False
+    if not by_uid and unified_path.is_file() and unified_path.stat().st_size > 0:
+        preserved_existing = True
+        ordered: List[Dict[str, Any]] = []
+        for line in unified_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                item = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict):
+                ordered.append(item)
+    else:
+        ordered = sorted(
+            by_uid.values(),
+            key=lambda x: _parse_collected_ts(x.get("collected_at")),
+            reverse=True,
+        )
+        lines = [json.dumps(item, ensure_ascii=False) for item in ordered]
+        atomic_write_text(unified_path, ("\n".join(lines) + "\n") if lines else "")
 
     by_platform: Dict[str, int] = {}
     by_media_type: Dict[str, int] = {}
@@ -287,5 +383,8 @@ def merge_unified_catalog(cfg: HubConfig) -> Dict[str, Any]:
         "by_media_type": by_media_type,
         "with_transcript": with_transcript,
         "with_summary": with_summary,
+        "preserved_existing": preserved_existing,
+        "corrupt_lines": corrupt_lines,
+        "shards_read": shards_read,
         "unified_rel_path": unified_path.relative_to(cfg.deliverable_root).as_posix(),
     }

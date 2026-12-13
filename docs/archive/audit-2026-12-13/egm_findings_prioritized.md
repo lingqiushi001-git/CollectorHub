@@ -119,12 +119,12 @@ README.md 中提到 mac-intl 节点需要定时调度，但仓库中没有提供
     </array>
     
     <key>WorkingDirectory</key>
-    <string>/Users/apollo/Workspace/collectors/collector-hub</string>
+    <string><HOME>/Workspace/collectors/collector-hub</string>
     
     <key>EnvironmentVariables</key>
     <dict>
         <key>COLLECTOR_DELIVERABLE_ROOT</key>
-        <string>/Users/apollo/OneDrive-个人/90-自动运行</string>
+        <string><HOME>/OneDrive-个人/90-自动运行</string>
         <key>COLLECTOR_NODE_ID</key>
         <string>mac-intl</string>
         <key>PYTHONUTF8</key>
@@ -140,9 +140,9 @@ README.md 中提到 mac-intl 节点需要定时调度，但仓库中没有提供
     </dict>
     
     <key>StandardOutPath</key>
-    <string>/Users/apollo/.local/state/collector-hub/logs/mac-intl.log</string>
+    <string><HOME>/.local/state/collector-hub/logs/mac-intl.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/apollo/.local/state/collector-hub/logs/mac-intl.error.log</string>
+    <string><HOME>/.local/state/collector-hub/logs/mac-intl.error.log</string>
     
     <key>KeepAlive</key>
     <false/>

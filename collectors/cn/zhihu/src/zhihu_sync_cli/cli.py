@@ -97,6 +97,12 @@ def _append_run_log(
 
 def _cmd_init(args) -> int:
     target = Path(args.config).expanduser() if args.config else (DEFAULT_HOME_DIR / "config.json")
+    if target.exists() and not getattr(args, "force", False):
+        _emit(
+            {"ok": False, "error": f"配置文件已存在: {target}，如需覆盖请传入 --force"},
+            args.json,
+        )
+        return 2
     write_default_config(target, output_dir=args.output_dir, state_dir=args.state_dir, log_dir=args.log_dir)
     cfg = load_config(config_path=str(target))
     cfg.ensure_dirs()
@@ -517,7 +523,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("init", parents=[common], help="初始化配置文件与目录")
+    p_init = sub.add_parser("init", parents=[common], help="初始化配置文件与目录")
+    p_init.add_argument("--force", action="store_true", help="覆盖已存在的配置文件")
     p_login = sub.add_parser("login", parents=[common], help="打开浏览器登录知乎并保存登录态")
     p_login.add_argument("--timeout", type=int, default=180, help="等待登录的秒数（默认 180）")
     sub.add_parser("check", parents=[common], help="验证 Access Secret 与收藏夹接口")

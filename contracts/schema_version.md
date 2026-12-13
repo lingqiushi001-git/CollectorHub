@@ -29,3 +29,10 @@ date: 2026-12-11
 
 - **为什么 CLI 为 `collector/v2`**：早期的 `wechat-collector` 使用 `collector/v1`（仅包含 6 个基础退出码且无 `lock_busy`/`env_unavailable`/`state_corrupted`/`persist_failed`/`provider_error` 细分）。`collector-hub` 统一后升级为 `collector/v2`，并由 `src/hub/adapters.py` 为存量 3 个国内采集器做向后兼容归一化。
 - **兼容性规则**：同一主版本号（如 `v1`/`v2`）内允许新增可选字段，禁止删除或重命名已发布必填字段；破坏性变更须提升主版本号并同步更新本清单与 `contracts/*.schema.json`。
+
+## 变更记录 (Changelog)
+
+- **2026-12-13**：
+  - `contracts/telemetry_ops.schema.json`：新增根级 `oneOf` 校验入口（覆盖 `run_record` / `node_profile` / `error_bundle` / `latest_status`），并在 `ops-run/v1` 中增加可选字段 `dry_run`（布尔值）用于隔离预演记录。
+  - `catalog-shard-manifest/v1`：随分片 `<platform>.jsonl` 配套生成 `<platform>.manifest.json`（含 `item_count`、`read_errors`、`complete` 与 `sha256`），用于部分读取失败保护与完整性核验。
+  - `node-profile/v1` & `error-bundle/v1`：新增可选诊断字段 `collectors.<id>.last_doctor_at`、`nodes.<id>.clock_skew` 以及报错包 `stdout_truncated` / `stderr_truncated` 标记。

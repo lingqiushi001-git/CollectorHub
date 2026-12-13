@@ -47,13 +47,13 @@ def _strip_comment(line: str) -> str:
 
 def _expand_env(value: str) -> str:
     """展开环境变量占位符，仅允许白名单中的变量。
-    
+
     Args:
         value: 包含 ${VAR_NAME} 占位符的字符串
-        
+
     Returns:
         展开后的字符串
-        
+
     Raises:
         ValueError: 如果尝试展开白名单外的环境变量
     """
@@ -200,6 +200,9 @@ def _parse_list(
                 item_dict[k] = None
             if index < len(tokens) and tokens[index][0] > indent:
                 nested, index = _parse_dict(tokens, index, tokens[index][0], expand_env=expand_env)
+                overlap = set(item_dict) & set(nested)
+                if overlap:
+                    raise ValueError(f"YAML 列表项存在重复键: {', '.join(sorted(overlap))}")
                 item_dict.update(nested)
             items.append(item_dict)
         else:
@@ -236,6 +239,8 @@ def _parse_dict(
         if content.startswith("- ") or content == "-":
             break
         key, v_raw = _split_key_value(content)
+        if key in result:
+            raise ValueError(f"YAML 存在重复键: {key!r}")
         index += 1
         if v_raw != "":
             result[key] = _parse_scalar(v_raw, expand_env=expand_env)
@@ -257,5 +262,7 @@ def loads_yaml_or_json(text: str, *, expand_env: bool = True) -> Any:
     tokens = _tokenize(text)
     if not tokens:
         return {}
-    parsed, _ = _parse_block(tokens, 0, tokens[0][0], expand_env=expand_env)
+    parsed, next_idx = _parse_block(tokens, 0, tokens[0][0], expand_env=expand_env)
+    if next_idx != len(tokens):
+        raise ValueError(f"YAML 缩进或结构异常，存在未解析行: {tokens[next_idx][1]!r}")
     return parsed

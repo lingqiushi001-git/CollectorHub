@@ -971,7 +971,7 @@ class TestReleaseRegressions(unittest.TestCase):
             self.assertEqual(self.run_cli("status", "--log-dir", "logs"),
                              (1, {"ok": False, "error": "unreadable state"}))
         rc, result = self.run_cli(
-            "init", "--output-dir", str(blocker), "--state-dir", str(self.root / "state"), "--log-dir", "logs",
+            "init", "--force", "--output-dir", str(blocker), "--state-dir", str(self.root / "state"), "--log-dir", "logs",
         )
         self.assertEqual(rc, 1)
         self.assertFalse(result["ok"])

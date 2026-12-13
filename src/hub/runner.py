@@ -21,8 +21,14 @@ from .adapters import (
 )
 from .catalog import scan_platform_catalog
 from .config import CollectorSpec, HubConfig
-from .redact import redact_command, redact_text
-from .runtime import LockBusyError, NodeRunLock, atomic_write_json, now_local
+from .redact import redact_command, redact_text, redact_value
+from .runtime import (
+    LockBusyError,
+    NodeRunLock,
+    append_jsonl_durable,
+    atomic_write_json,
+    now_local,
+)
 from .vpn_gate import HttpFetchFn, VpnGateResult, check_vpn_gate
 
 SubprocessRunFn = Callable[..., subprocess.CompletedProcess]
@@ -49,9 +55,34 @@ def _pick_higher_severity_exit(current_exit: int, new_exit: int) -> int:
 
 
 def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    append_jsonl_durable(path, record)
+
+
+def _load_daily_marker(marker: Path) -> Optional[Dict[str, Any]]:
+    if not marker.is_file():
+        return None
+    try:
+        loaded = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    if "sync_done" not in loaded:
+        return {
+            **loaded,
+            "sync_done": True,
+            "telemetry_written": True,
+            "catalog_done": True,
+        }
+    return loaded
+
+
+def _coerce_subprocess_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
 
 
 def _git_info(repo_root: Path) -> Dict[str, Optional[str]]:
@@ -68,7 +99,7 @@ def _git_info(repo_root: Path) -> Dict[str, Optional[str]]:
             if proc.returncode == 0:
                 val = proc.stdout.strip()
                 return val or None
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         return None
 
@@ -101,6 +132,7 @@ def write_node_profile(
     *,
     doctor_statuses: Optional[Dict[str, str]] = None,
     vpn_gate_last: Optional[Dict[str, Any]] = None,
+    persist: bool = True,
 ) -> Dict[str, Any]:
     """生成并回传本节点环境与版本快照 node_profile.json（增量合并既有状态，避免互相覆写）。"""
     git = _git_info(cfg.repo_root)
@@ -130,8 +162,10 @@ def write_node_profile(
         prev_c = prev_collectors.get(spec.id) if isinstance(prev_collectors.get(spec.id), dict) else {}
         if doctor_statuses is not None and spec.id in doctor_statuses:
             last_doc = doctor_statuses[spec.id]
+            last_doc_at = now_local(cfg.timezone).isoformat()
         else:
             last_doc = prev_c.get("last_doctor_status")
+            last_doc_at = prev_c.get("last_doctor_at")
         collectors_info[spec.id] = {
             "enabled": spec.enabled,
             "status": spec.status,
@@ -139,6 +173,7 @@ def write_node_profile(
             "venv_found": venv_found,
             "deliverable_dir_exists": deliv_exists,
             "last_doctor_status": last_doc,
+            "last_doctor_at": last_doc_at,
         }
 
     node_meta = cfg.nodes_meta.get(cfg.node_id) or {}
@@ -147,7 +182,9 @@ def write_node_profile(
     branch_mismatch = bool(
         expected_branch and git_branch not in (None, "", "unknown") and git_branch != expected_branch
     )
-    effective_vpn_gate = vpn_gate_last if vpn_gate_last is not None else prev_profile.get("vpn_gate_last")
+    effective_vpn_gate = (
+        redact_value(vpn_gate_last) if vpn_gate_last is not None else prev_profile.get("vpn_gate_last")
+    )
     ops_writable = (
         _check_dir_writable(cfg.node_ops_dir())
         if (cfg.deliverable_root is not None and cfg.deliverable_root.exists())
@@ -169,7 +206,7 @@ def write_node_profile(
         "vpn_gate_last": effective_vpn_gate,
         "collectors": collectors_info,
     }
-    if profile_path is not None and cfg.deliverable_root is not None and cfg.deliverable_root.exists():
+    if persist and profile_path is not None and cfg.deliverable_root is not None and cfg.deliverable_root.exists():
         atomic_write_json(profile_path, profile)
     return profile
 
@@ -215,19 +252,25 @@ def _write_error_bundle(
         return None
     errors_dir = cfg.node_ops_dir() / "errors"
     bundle_path = errors_dir / f"{run_id}_{spec.id}.json"
-    bundle = {
-        "schema_version": "error-bundle/v1",
-        "run_id": run_id,
-        "node_id": cfg.node_id,
-        "platform": spec.id,
-        "captured_at": now_local(cfg.timezone).isoformat(),
-        "git_commit": git_commit,
-        "exit_code": norm.exit_code,
-        "status": norm.status,
-        "command_redacted": redact_command(cmd),
-        "stdout_excerpt_redacted": redact_text(stdout)[-4000:],
-        "stderr_redacted": redact_text(stderr)[-8000:],
-    }
+    safe_stdout = redact_text(stdout)
+    safe_stderr = redact_text(stderr)
+    bundle = redact_value(
+        {
+            "schema_version": "error-bundle/v1",
+            "run_id": run_id,
+            "node_id": cfg.node_id,
+            "platform": spec.id,
+            "captured_at": now_local(cfg.timezone).isoformat(),
+            "git_commit": git_commit,
+            "exit_code": norm.exit_code,
+            "status": norm.status,
+            "command_redacted": redact_command(cmd),
+            "stdout_truncated": len(safe_stdout) > 4000,
+            "stderr_truncated": len(safe_stderr) > 8000,
+            "stdout_excerpt_redacted": safe_stdout[-4000:],
+            "stderr_redacted": safe_stderr[-8000:],
+        }
+    )
     atomic_write_json(bundle_path, bundle)
     _cleanup_old_error_bundles(errors_dir)
     return bundle_path.relative_to(cfg.deliverable_root).as_posix()
@@ -285,6 +328,8 @@ def _run_node_pipeline_locked(
     subprocess_run: Optional[SubprocessRunFn] = None,
     vpn_fetch_fn: Optional[HttpFetchFn] = None,
 ) -> Dict[str, Any]:
+    if action == "sync" and not dry_run and cfg.deliverable_root is None:
+        raise ValueError("正式 sync 模式必须配置 deliverable_root / COLLECTOR_DELIVERABLE_ROOT")
     runner = subprocess_run or subprocess.run
     now = now_local(cfg.timezone)
     month_key = now.strftime("%Y-%m")
@@ -304,6 +349,7 @@ def _run_node_pipeline_locked(
         )
         if not vpn_result.ok:
             run_id = uuid.uuid4().hex[:12]
+            safe_vpn = redact_value(vpn_result.to_dict())
             record = {
                 "schema_version": "ops-run/v1",
                 "run_id": run_id,
@@ -311,6 +357,7 @@ def _run_node_pipeline_locked(
                 "platform": "vpn_gate",
                 "region": str(node_meta.get("region") or "intl"),
                 "action": "vpn_gate",
+                "dry_run": bool(dry_run),
                 "started_at": now.isoformat(),
                 "finished_at": now_local(cfg.timezone).isoformat(),
                 "duration_sec": 0.0,
@@ -324,23 +371,20 @@ def _run_node_pipeline_locked(
                 "error_bundle_rel_path": None,
                 "metrics": {},
             }
-            if cfg.deliverable_root is not None:
+            if cfg.deliverable_root is not None and not dry_run:
                 _append_jsonl(cfg.node_runs_dir() / f"{month_key}.jsonl", record)
-            profile = write_node_profile(cfg, vpn_gate_last=vpn_result.to_dict())
+            profile = write_node_profile(cfg, vpn_gate_last=safe_vpn, persist=not dry_run)
             return {
                 "ok": False,
                 "exit_code": 11,
                 "node_id": cfg.node_id,
-                "vpn_gate": vpn_result.to_dict(),
+                "vpn_gate": safe_vpn,
                 "runs": [record],
                 "catalog": [],
                 "node_profile": profile,
             }
 
-    targets = cfg.collectors_for_node(only_enabled=True)
-    if platforms:
-        wanted = set(platforms)
-        targets = [c for c in targets if c.id in wanted]
+    targets = cfg.resolve_target_collectors(platforms, only_enabled=True)
 
     idempotent_lock = bool(node_meta.get("idempotent_daily_lock", False))
     jitter_range = node_meta.get("inter_task_jitter_sec") or [0, 0]
@@ -358,11 +402,63 @@ def _run_node_pipeline_locked(
 
         run_id = uuid.uuid4().hex[:12]
         started_at = now_local(cfg.timezone)
+        plat_today_key = started_at.strftime("%Y-%m-%d")
+        plat_month_key = started_at.strftime("%Y-%m")
         t0 = time.monotonic()
 
-        # 单日幂等锁：避免 Windows 当天多次开关机重复抓取已成功平台
-        marker = _daily_marker_path(cfg, spec.id, today_key)
-        if action == "sync" and not dry_run and not force and idempotent_lock and marker.is_file():
+        # 单日幂等锁：避免 Windows 当天多次开关机重复抓取已成功平台；若遥测或分片索引未闭环则只补建对应阶段
+        marker = _daily_marker_path(cfg, spec.id, plat_today_key)
+        marker_data = (
+            _load_daily_marker(marker)
+            if (action == "sync" and not dry_run and not force and idempotent_lock)
+            else None
+        )
+        if marker_data and marker_data.get("sync_done"):
+            telemetry_ok = bool(marker_data.get("telemetry_written", True))
+            catalog_ok = bool(marker_data.get("catalog_done", True))
+            marker_dirty = False
+            recovered_stages: List[str] = []
+
+            if not telemetry_ok and cfg.deliverable_root is not None and isinstance(
+                marker_data.get("pending_record"), dict
+            ):
+                target_month = str(marker_data.get("month_key") or plat_month_key)
+                try:
+                    _append_jsonl(
+                        cfg.node_runs_dir() / f"{target_month}.jsonl",
+                        marker_data["pending_record"],
+                    )
+                    telemetry_ok = True
+                    marker_data["telemetry_written"] = True
+                    marker_data.pop("pending_record", None)
+                    marker_dirty = True
+                    recovered_stages.append("telemetry")
+                except OSError:
+                    overall_exit = _pick_higher_severity_exit(overall_exit, 52)
+
+            if not catalog_ok and not skip_catalog and cfg.deliverable_root is not None:
+                try:
+                    cat_rep = scan_platform_catalog(cfg, spec)
+                    catalog_reports.append(cat_rep)
+                    if int(cat_rep.get("read_errors", 0) or 0) == 0:
+                        catalog_ok = True
+                        marker_data["catalog_done"] = True
+                        marker_dirty = True
+                        recovered_stages.append("catalog")
+                    else:
+                        overall_exit = _pick_higher_severity_exit(overall_exit, 40)
+                except OSError:
+                    overall_exit = _pick_higher_severity_exit(overall_exit, 52)
+
+            if marker_dirty:
+                try:
+                    atomic_write_json(marker, marker_data)
+                except OSError:
+                    overall_exit = _pick_higher_severity_exit(overall_exit, 52)
+
+            msg = f"今日 ({plat_today_key}) 已完成同步，单日幂等锁跳过重复执行"
+            if recovered_stages:
+                msg += f"（已补建阶段: {', '.join(recovered_stages)}）"
             record = {
                 "schema_version": "ops-run/v1",
                 "run_id": run_id,
@@ -370,12 +466,13 @@ def _run_node_pipeline_locked(
                 "platform": spec.id,
                 "region": spec.region,
                 "action": action,
+                "dry_run": False,
                 "started_at": started_at.isoformat(),
                 "finished_at": now_local(cfg.timezone).isoformat(),
                 "duration_sec": 0.0,
                 "status": "skipped",
                 "exit_code": 0,
-                "message": f"今日 ({today_key}) 已完成同步，单日幂等锁跳过重复执行",
+                "message": msg,
                 "retry_at": None,
                 "action_required": None,
                 "error_bundle_rel_path": None,
@@ -417,9 +514,9 @@ def _run_node_pipeline_locked(
                     message=f"执行超时 ({spec.timeout_sec}s)",
                     action_required=f"{spec.display_name} 执行超时，建议核查网络或调大 timeout_sec",
                 )
-                # 显式检查 None，防止空指针异常
-                stdout_raw = exc.stdout.decode("utf-8", errors="replace") if exc.stdout else ""
-                stderr_raw = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
+                # 兼容 TimeoutExpired.stdout/stderr 为 None、bytes 或 str 三种情况
+                stdout_raw = _coerce_subprocess_text(exc.stdout)
+                stderr_raw = _coerce_subprocess_text(exc.stderr)
             except OSError as exc:
                 norm = NormalizedResult(
                     status="env_unavailable",
@@ -430,7 +527,7 @@ def _run_node_pipeline_locked(
                 stdout_raw, stderr_raw = "", str(exc)
 
             err_rel = None
-            if norm.exit_code not in (0, 12):
+            if norm.exit_code not in (0, 12) and not dry_run:
                 err_rel = _write_error_bundle(
                     cfg,
                     run_id=run_id,
@@ -445,6 +542,8 @@ def _run_node_pipeline_locked(
         duration_sec = round(time.monotonic() - t0, 3)
         safe_message = redact_text(norm.message)
         safe_action = redact_text(norm.action_required) if norm.action_required else None
+        safe_retry_at = redact_text(str(norm.retry_at)) if norm.retry_at is not None else None
+        safe_metrics = redact_value(norm.metrics)
         record = {
             "schema_version": "ops-run/v1",
             "run_id": run_id,
@@ -452,43 +551,72 @@ def _run_node_pipeline_locked(
             "platform": spec.id,
             "region": spec.region,
             "action": action,
+            "dry_run": bool(dry_run),
             "started_at": started_at.isoformat(),
             "finished_at": now_local(cfg.timezone).isoformat(),
             "duration_sec": duration_sec,
             "status": norm.status,
             "exit_code": norm.exit_code,
             "message": safe_message,
-            "retry_at": norm.retry_at,
+            "retry_at": safe_retry_at,
             "action_required": safe_action,
             "error_bundle_rel_path": err_rel,
-            "metrics": norm.metrics,
+            "metrics": safe_metrics,
         }
         runs.append(record)
         if action == "doctor":
             doctor_statuses[spec.id] = norm.status
 
-        if cfg.deliverable_root is not None:
-            _append_jsonl(cfg.node_runs_dir() / f"{month_key}.jsonl", record)
-
-        if norm.exit_code == 0 and action == "sync" and not dry_run and idempotent_lock:
-            atomic_write_json(marker, {"run_id": run_id, "completed_at": now_local(cfg.timezone).isoformat()})
+        telemetry_written = True
+        if cfg.deliverable_root is not None and not dry_run:
+            try:
+                _append_jsonl(cfg.node_runs_dir() / f"{plat_month_key}.jsonl", record)
+            except OSError:
+                telemetry_written = False
+                overall_exit = _pick_higher_severity_exit(overall_exit, 52)
 
         overall_exit = _pick_higher_severity_exit(overall_exit, norm.exit_code)
 
         # 同步完成后刷新本平台内容资产分片索引（全相对路径）
+        catalog_done = True if (action != "sync" or dry_run or skip_catalog) else False
         if action == "sync" and not dry_run and not skip_catalog and cfg.deliverable_root is not None:
-            catalog_reports.append(scan_platform_catalog(cfg, spec))
+            try:
+                cat_rep = scan_platform_catalog(cfg, spec)
+                catalog_reports.append(cat_rep)
+                if int(cat_rep.get("read_errors", 0) or 0) == 0:
+                    catalog_done = True
+                else:
+                    catalog_done = False
+                    overall_exit = _pick_higher_severity_exit(overall_exit, 40)
+            except OSError:
+                catalog_done = False
+                overall_exit = _pick_higher_severity_exit(overall_exit, 52)
 
+        if norm.exit_code == 0 and action == "sync" and not dry_run and idempotent_lock:
+            marker_payload: Dict[str, Any] = {
+                "run_id": run_id,
+                "completed_at": now_local(cfg.timezone).isoformat(),
+                "month_key": plat_month_key,
+                "sync_done": True,
+                "telemetry_written": telemetry_written,
+                "catalog_done": catalog_done,
+            }
+            if not telemetry_written:
+                marker_payload["pending_record"] = record
+            atomic_write_json(marker, marker_payload)
+
+    safe_vpn_last = redact_value(vpn_result.to_dict()) if vpn_result else None
     profile = write_node_profile(
         cfg,
         doctor_statuses=doctor_statuses if doctor_statuses else None,
-        vpn_gate_last=vpn_result.to_dict() if vpn_result else None,
+        vpn_gate_last=safe_vpn_last,
+        persist=not dry_run,
     )
     return {
         "ok": overall_exit in (0, 12),
         "exit_code": overall_exit,
         "node_id": cfg.node_id,
-        "vpn_gate": vpn_result.to_dict() if vpn_result else None,
+        "vpn_gate": safe_vpn_last,
         "runs": runs,
         "catalog": catalog_reports,
         "node_profile": profile,

@@ -10,9 +10,54 @@ from typing import Any, Dict, List, Optional
 
 from .catalog import merge_unified_catalog
 from .config import HubConfig
-from .runtime import atomic_write_text, iso_week_key, now_local, to_local
+from .runtime import (
+    LockBusyError,
+    NodeRunLock,
+    atomic_write_text,
+    iso_week_key,
+    now_local,
+    to_local,
+)
 
 _VALID_RUN_FILE_RE = re.compile(r"^\d{4}-\d{2}\.jsonl$")
+_MAX_FUTURE_SKEW = timedelta(minutes=10)
+_VALID_RUN_ACTIONS = frozenset({"doctor", "auth", "sync", "report", "vpn_gate"})
+_VALID_RUN_STATUSES = frozenset(
+    {
+        "ok",
+        "no_change",
+        "auth_required",
+        "env_unavailable",
+        "lock_busy",
+        "rate_limited",
+        "blocked",
+        "partial",
+        "invalid",
+        "state_corrupted",
+        "persist_failed",
+        "provider_error",
+        "skipped",
+    }
+)
+
+
+def _is_valid_run_record(obj: Dict[str, Any]) -> bool:
+    if obj.get("schema_version") != "ops-run/v1":
+        return False
+    for key in ("run_id", "node_id", "platform"):
+        val = obj.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return False
+    if obj.get("action") not in _VALID_RUN_ACTIONS:
+        return False
+    if obj.get("status") not in _VALID_RUN_STATUSES:
+        return False
+    exit_code = obj.get("exit_code")
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        return False
+    if not isinstance(obj.get("metrics"), dict):
+        return False
+    return True
 
 
 def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
@@ -25,6 +70,11 @@ def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
         return dt
     except ValueError:
         return None
+
+
+def _run_timestamp(record: Dict[str, Any]) -> datetime:
+    dt = _parse_iso(record.get("finished_at") or record.get("started_at"))
+    return dt if dt is not None else datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _load_all_runs(cfg: HubConfig, current: datetime) -> List[Dict[str, Any]]:
@@ -51,7 +101,7 @@ def _load_all_runs(cfg: HubConfig, current: datetime) -> List[Dict[str, Any]]:
                     continue
                 try:
                     obj = json.loads(stripped)
-                    if not isinstance(obj, dict):
+                    if not isinstance(obj, dict) or not _is_valid_run_record(obj):
                         continue
                     rid = obj.get("run_id")
                     if rid:
@@ -102,6 +152,26 @@ def aggregate_all(
     if cfg.node_id != "mac-intl" and not allow_non_aggregator:
         raise ValueError("仅允许 mac-intl 节点执行汇总写入，若需应急执行请传入 --allow-non-aggregator")
 
+    lock_path = cfg.state_root / "locks" / "aggregate.lock"
+    try:
+        with NodeRunLock(lock_path):
+            return _aggregate_all_locked(cfg, now=now, write_weekly=write_weekly)
+    except LockBusyError:
+        return {
+            "ok": True,
+            "exit_code": 12,
+            "status": "lock_busy",
+            "message": "已有汇总任务正在运行，本次跳过",
+        }
+
+
+def _aggregate_all_locked(
+    cfg: HubConfig,
+    *,
+    now: Optional[datetime] = None,
+    write_weekly: bool = False,
+) -> Dict[str, Any]:
+
     current = to_local(now, cfg.timezone) if now else now_local(cfg.timezone)
     today_prefix = current.strftime("%Y-%m-%d")
     month_key = current.strftime("%Y-%m")
@@ -114,30 +184,70 @@ def aggregate_all(
     action_items: List[Dict[str, Any]] = []
     nodes_summary: Dict[str, Any] = {}
 
-    # 1. 节点心跳健康评估
+    # 1. 节点心跳、时钟漂移与 VPN 门禁评估
     for node_id, meta in cfg.nodes_meta.items():
         profile = node_profiles.get(node_id)
-        node_runs = [r for r in all_runs if r.get("node_id") == node_id]
+        node_runs = [r for r in all_runs if r.get("node_id") == node_id and not r.get("dry_run")]
         last_ts = None
-        if profile and profile.get("updated_at"):
-            last_ts = _parse_iso(profile["updated_at"])
+        clock_skew = False
+        future_limit = current + _MAX_FUTURE_SKEW
+
+        profile_ts = _parse_iso(profile.get("updated_at")) if (profile and profile.get("updated_at")) else None
+        if profile_ts is not None:
+            if profile_ts > future_limit:
+                clock_skew = True
+            else:
+                last_ts = profile_ts
+
         for r in node_runs:
             ts = _parse_iso(r.get("finished_at") or r.get("started_at"))
-            if ts and (last_ts is None or ts > last_ts):
+            if ts is None:
+                continue
+            if ts > future_limit:
+                clock_skew = True
+                continue
+            if last_ts is None or ts > last_ts:
                 last_ts = ts
 
         stale_hours = int(meta.get("heartbeat_stale_hours", 48))
         stale = last_ts is None or (current - last_ts) > timedelta(hours=stale_hours)
         has_enabled = any(c.enabled for c in cfg.collectors_for_node(node_id, only_enabled=False))
 
+        vpn_runs = [r for r in node_runs if r.get("platform") == "vpn_gate"]
+        vpn_runs.sort(key=_run_timestamp)
+        latest_vpn_run = vpn_runs[-1] if vpn_runs else None
+        vpn_profile = (profile or {}).get("vpn_gate_last")
+        vpn_failed = False
+        vpn_reason: Optional[str] = None
+        if isinstance(vpn_profile, dict) and vpn_profile.get("ok") is False:
+            vpn_failed = True
+            vpn_reason = str(vpn_profile.get("reason") or "")
+        elif latest_vpn_run is not None and int(latest_vpn_run.get("exit_code", 0) or 0) != 0:
+            latest_vpn_ts = _run_timestamp(latest_vpn_run)
+            resolved_by_profile = (
+                isinstance(vpn_profile, dict)
+                and vpn_profile.get("ok") is True
+                and profile_ts is not None
+                and profile_ts <= future_limit
+                and profile_ts >= latest_vpn_ts
+            )
+            if not resolved_by_profile:
+                vpn_failed = True
+                vpn_reason = str(
+                    latest_vpn_run.get("action_required")
+                    or latest_vpn_run.get("message")
+                    or ""
+                )
+
         nodes_summary[node_id] = {
             "display_name": meta.get("display_name", node_id),
             "last_heartbeat": to_local(last_ts, cfg.timezone).isoformat() if last_ts else None,
             "stale": stale,
+            "clock_skew": clock_skew,
             "git_branch": (profile or {}).get("git_branch"),
             "git_commit": (profile or {}).get("git_commit"),
             "branch_mismatch": bool((profile or {}).get("branch_mismatch", False)),
-            "vpn_gate_last": (profile or {}).get("vpn_gate_last"),
+            "vpn_gate_last": vpn_profile,
         }
         if has_enabled and stale:
             action_items.append(
@@ -146,6 +256,26 @@ def aggregate_all(
                     "platform": "node_heartbeat",
                     "severity": "yellow",
                     "reason": f"{meta.get('display_name', node_id)} 超过 {stale_hours} 小时未回传心跳",
+                    "error_bundle_rel_path": None,
+                }
+            )
+        if clock_skew:
+            action_items.append(
+                {
+                    "node_id": node_id,
+                    "platform": "clock_skew",
+                    "severity": "yellow",
+                    "reason": f"{meta.get('display_name', node_id)} 检测到异常未来时间戳（时钟超前）",
+                    "error_bundle_rel_path": None,
+                }
+            )
+        if vpn_failed:
+            action_items.append(
+                {
+                    "node_id": node_id,
+                    "platform": "vpn_gate",
+                    "severity": "red",
+                    "reason": vpn_reason or f"{meta.get('display_name', node_id)} VPN 门禁熔断",
                     "error_bundle_rel_path": None,
                 }
             )
@@ -167,9 +297,13 @@ def aggregate_all(
     platforms_summary: Dict[str, Any] = {}
     for spec in cfg.collectors:
         plat_runs = [
-            r for r in all_runs if r.get("platform") == spec.id and r.get("action") == "sync"
+            r
+            for r in all_runs
+            if r.get("platform") == spec.id
+            and r.get("action") == "sync"
+            and not r.get("dry_run")
         ]
-        plat_runs.sort(key=lambda r: str(r.get("finished_at") or r.get("started_at") or ""))
+        plat_runs.sort(key=_run_timestamp)
         latest = plat_runs[-1] if plat_runs else None
         today_new = 0
         for r in plat_runs:
@@ -181,6 +315,16 @@ def aggregate_all(
         latest_status = latest.get("status") if latest else None
         health = _health_for_status(latest_status, planned)
         latest_metrics = (latest.get("metrics") or {}) if latest else {}
+
+        stale_platform_reason: Optional[str] = None
+        if not planned and latest is not None and health == "green":
+            node_stale_hours = int((cfg.nodes_meta.get(spec.node) or {}).get("heartbeat_stale_hours", 48))
+            latest_ts = _parse_iso(latest.get("finished_at") or latest.get("started_at"))
+            if latest_ts is not None and (current - latest_ts) > timedelta(hours=node_stale_hours):
+                health = "yellow"
+                stale_platform_reason = (
+                    f"{spec.display_name} 超过 {node_stale_hours} 小时未完成有效同步"
+                )
 
         platforms_summary[spec.id] = {
             "display_name": spec.display_name,
@@ -194,12 +338,12 @@ def aggregate_all(
             "pending_queue": int(latest_metrics.get("pending_queue", 0) or 0),
             "dead_letter": int(latest_metrics.get("dead_letter", 0) or 0),
             "catalog_items": int(catalog_summary["by_platform"].get(spec.id, 0)),
-            "action_required": (latest or {}).get("action_required"),
+            "action_required": (latest or {}).get("action_required") or stale_platform_reason,
             "error_bundle_rel_path": (latest or {}).get("error_bundle_rel_path"),
         }
 
         if not planned and latest:
-            reason = latest.get("action_required")
+            reason = latest.get("action_required") or stale_platform_reason
             if health == "red" and not reason:
                 reason = f"{spec.display_name} 最近一次同步失败（status={latest_status or 'unknown'}），请检查报错包"
             if reason:
@@ -338,7 +482,7 @@ def _render_weekly_report(
     weekly_new: Dict[str, int] = {}
     weekly_failures: Dict[str, int] = {}
     for r in all_runs:
-        if r.get("action") != "sync":
+        if r.get("action") != "sync" or r.get("dry_run"):
             continue
         ts = _parse_iso(r.get("started_at"))
         if ts and ts >= cutoff:
