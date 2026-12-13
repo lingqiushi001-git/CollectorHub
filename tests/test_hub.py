@@ -1919,13 +1919,14 @@ class TestPhase6WindowsHardening(unittest.TestCase):
                 "if($e.Count -gt 0){throw 'AST parse failed'};"
                 "$fn=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ValidPythonExe'},$true);"
                 "Invoke-Expression $fn.Extent.Text;"
-                "$ok=Test-ValidPythonExe -Candidate $args[0];"
+                "$ok=Test-ValidPythonExe -Candidate $env:COLLECTOR_TEST_PYTHON;"
                 "if(-not $ok){throw 'valid python rejected'};"
                 "$bad=Test-ValidPythonExe -Candidate 'C:\\Users\\ci\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe';"
                 "if($bad){throw 'WindowsApps stub not rejected'}"
             )
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", script, sys.executable],
+                ["powershell", "-NoProfile", "-Command", script],
+                env={**os.environ, "COLLECTOR_TEST_PYTHON": sys.executable},
                 cwd=str(REPO_ROOT),
                 capture_output=True,
                 text=True,
