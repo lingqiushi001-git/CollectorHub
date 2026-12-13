@@ -76,6 +76,7 @@ cp registry/node.example.yaml registry/node.local.yaml
 ### 步骤 C：首跑验收与注册定时任务
 1. **方式一（零安装直接运行）**：在仓库根目录执行 `PYTHONPATH=src python3 -B -m hub ...`。
 2. **方式二（可编辑安装 CLI）**：执行 `python3 -m pip install -e .` 后可直接运行 `collector-hub ...`。
+> 说明：`collector-hub` 为 Monorepo 编排器，运行时须定位仓库内的 `registry/` 与 `collectors/cn/`，仅支持在仓库根目录直接运行或 `pip install -e .` 可编辑安装；Windows 若在独立 `.venv` 外直接运行采集器或测试，请先执行 `pip install tzdata`。
 
 **首跑验收（按端复制）**：
 - **Windows (`win-cn`, PowerShell)**：

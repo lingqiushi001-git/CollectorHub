@@ -63,7 +63,7 @@ def atomic_write_text(path: Path, content: str, *, retries: int = 4) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
     try:
-        with tmp.open("w", encoding="utf-8") as fh:
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)
             fh.flush()
             _fsync_fd(fh.fileno())

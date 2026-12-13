@@ -24,6 +24,8 @@ $SrcPath = Join-Path $RepoRoot "src"
 $env:PYTHONPATH = if ($env:PYTHONPATH) { "$SrcPath;$($env:PYTHONPATH)" } else { $SrcPath }
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 $LocalApp = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE ".collector-hub" }
 $LogDir = Join-Path $LocalApp "collector-hub\logs"
@@ -46,11 +48,17 @@ $CmdArgs += @("run", "--action", $Action)
 
 "=== [$(Get-Date -Format 'o')] start: win-cn action=$Action ===" | Out-File -FilePath $LogFile -Append -Encoding utf8
 
+$ExitCode = 1
 Push-Location $RepoRoot
+$PrevEap = $ErrorActionPreference
 try {
-    & $PythonExe @CmdArgs *>> $LogFile
-    $ExitCode = $LASTEXITCODE
+    $ErrorActionPreference = "Continue"
+    & $PythonExe @CmdArgs 2>&1 |
+        ForEach-Object { $_.ToString() } |
+        Out-File -FilePath $LogFile -Append -Encoding utf8
+    $ExitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
 } finally {
+    $ErrorActionPreference = $PrevEap
     Pop-Location
 }
 

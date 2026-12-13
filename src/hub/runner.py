@@ -528,16 +528,20 @@ def _run_node_pipeline_locked(
 
             err_rel = None
             if norm.exit_code not in (0, 12) and not dry_run:
-                err_rel = _write_error_bundle(
-                    cfg,
-                    run_id=run_id,
-                    spec=spec,
-                    git_commit=str(git["git_commit"]),
-                    cmd=cmd_used,
-                    norm=norm,
-                    stdout=stdout_raw,
-                    stderr=stderr_raw,
-                )
+                try:
+                    err_rel = _write_error_bundle(
+                        cfg,
+                        run_id=run_id,
+                        spec=spec,
+                        git_commit=str(git["git_commit"]),
+                        cmd=cmd_used,
+                        norm=norm,
+                        stdout=stdout_raw,
+                        stderr=stderr_raw,
+                    )
+                except OSError:
+                    err_rel = None
+                    overall_exit = _pick_higher_severity_exit(overall_exit, 52)
 
         duration_sec = round(time.monotonic() - t0, 3)
         safe_message = redact_text(norm.message)
@@ -603,7 +607,10 @@ def _run_node_pipeline_locked(
             }
             if not telemetry_written:
                 marker_payload["pending_record"] = record
-            atomic_write_json(marker, marker_payload)
+            try:
+                atomic_write_json(marker, marker_payload)
+            except OSError:
+                overall_exit = _pick_higher_severity_exit(overall_exit, 52)
 
     safe_vpn_last = redact_value(vpn_result.to_dict()) if vpn_result else None
     profile = write_node_profile(

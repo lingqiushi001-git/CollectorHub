@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -232,6 +233,43 @@ def build_catalog_item(
     }
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None:
+        try:
+            return bool(is_junction(path))
+        except OSError:
+            return False
+    return False
+
+
+def _iter_safe_markdown_files(platform_dir: Path) -> List[Path]:
+    """安全遍历平台交付目录下的 Markdown 文件，显式跳过隐藏目录与目录链接/junction。"""
+    collected: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(platform_dir, followlinks=False):
+        root = Path(dirpath)
+        safe_dirs: List[str] = []
+        for dname in sorted(dirnames):
+            if dname.startswith("."):
+                continue
+            if _is_link_or_junction(root / dname):
+                continue
+            safe_dirs.append(dname)
+        dirnames[:] = safe_dirs
+
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            if not fname.lower().endswith(".md"):
+                continue
+            if fname.lower() in _LEDGER_SKIP_NAMES or fname in _LEDGER_SKIP_NAMES:
+                continue
+            collected.append(root / fname)
+    return sorted(collected)
+
+
 def scan_platform_catalog(cfg: HubConfig, spec: CollectorSpec) -> Dict[str, Any]:
     """扫描单个平台的交付物目录并原子写出本节点分片 JSONL 及完整性清单。"""
     if cfg.deliverable_root is None:
@@ -255,14 +293,10 @@ def scan_platform_catalog(cfg: HubConfig, spec: CollectorSpec) -> Dict[str, Any]
 
     items: List[Dict[str, Any]] = []
     read_errors = 0
-    for md_path in sorted(platform_dir.rglob("*.md")):
-        if md_path.name.lower() in _LEDGER_SKIP_NAMES or md_path.name in _LEDGER_SKIP_NAMES:
-            continue
-        if any(part.startswith(".") for part in md_path.relative_to(platform_dir).parts):
-            continue
+    for md_path in _iter_safe_markdown_files(platform_dir):
         try:
             items.append(build_catalog_item(spec, md_path, cfg.deliverable_root))
-        except OSError:
+        except (OSError, ValueError):
             read_errors += 1
 
     has_existing = shard_path.is_file() and shard_path.stat().st_size > 0

@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any, Iterable, List, Optional
 
 _SECRET_PATTERNS = [
-    re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"']+"),
-    re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{6,}"),
+    re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s\"']+"),
+    re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}"),
     re.compile(r"(?i)(cookie\s*[:=]\s*)[^\r\n]+"),
     re.compile(
         r'(?i)("[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?secret|secret|token|password|passwd|cookie|authorization|session[_-]?id|credential)[A-Za-z0-9_.-]*"\s*:\s*")[^"]+(")'
@@ -43,20 +43,24 @@ def redact_text(text: str, extra_secrets: Optional[Iterable[str]] = None) -> str
         else:
             masked = pattern.sub("[REDACTED]", masked)
 
-    # 隐藏用户主目录和 Windows 常见用户目录绝对路径
-    sensitive_paths = [
+    # 隐藏用户主目录和 Windows 常见用户目录绝对路径（大小写不敏感，覆盖正斜杠与转义反斜杠）
+    raw_paths = [
         str(Path.home()),
         os.environ.get("LOCALAPPDATA", ""),
         os.environ.get("APPDATA", ""),
         os.environ.get("TEMP", ""),
         os.environ.get("TMP", ""),
     ]
+    sensitive_paths = sorted({p for p in raw_paths if p and len(p) > 3}, key=len, reverse=True)
 
     for path in sensitive_paths:
-        if path and len(path) > 3:
-            # 替换反斜杠和正斜杠两种形式
-            masked = masked.replace(path, "~")
-            masked = masked.replace(path.replace("\\", "/"), "~")
+        variants = sorted(
+            {path, path.replace("\\", "/"), path.replace("\\", "\\\\")},
+            key=len,
+            reverse=True,
+        )
+        for variant in variants:
+            masked = re.sub(re.escape(variant), lambda _: "~", masked, flags=re.IGNORECASE)
 
     # 隐藏当前进程环境变量中的敏感值
     for key, val in os.environ.items():

@@ -220,7 +220,6 @@ def build_invocation(
     if spec.adapter == "xhs":
         env["XHS_HOME"] = str(profile_home)
         env["XHS_PROFILE"] = spec.profile
-        env.setdefault("XHS_LAYOUT", "custom")
         if deliverable_dir is not None:
             env["XHS_OUTPUT_DIR"] = str(deliverable_dir)
         cmd = [py, "-B", "-m", "xhs_collector", "--json"]

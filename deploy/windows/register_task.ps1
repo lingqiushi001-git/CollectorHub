@@ -27,9 +27,90 @@ if (-not (Test-Path $RunnerScript)) {
     throw "未找到运行包装脚本：$RunnerScript"
 }
 
-$ResolvedPy = (Get-Command $PythonExe -ErrorAction Stop).Source
-if (-not $ResolvedPy) {
-    throw "无法解析 Python 可执行文件：$PythonExe"
+if ($SyncTime -notmatch '^(?:[01]\d|2[0-3]):[0-5]\d$') {
+    throw "SyncTime 格式非法（必须为 HH:mm，24 小时制）：$SyncTime"
+}
+
+if ($DeliverableRoot -and -not (Test-Path -LiteralPath $DeliverableRoot -PathType Container)) {
+    throw "指定的 DeliverableRoot 目录不存在：$DeliverableRoot"
+}
+
+function Test-ValidPythonExe {
+    param(
+        [string]$Candidate,
+        [string[]]$PrefixArgs = @()
+    )
+    if (-not $Candidate) {
+        return $null
+    }
+    if ($Candidate -match '\\WindowsApps\\python[^\\]*\.exe$') {
+        return $null
+    }
+    $PrevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $Candidate @PrefixArgs -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            return $null
+        }
+        $RealPath = (& $Candidate @PrefixArgs -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -ne 0 -or -not $RealPath) {
+            return $null
+        }
+        $Trimmed = $RealPath.ToString().Trim()
+        if ($Trimmed -match '\\WindowsApps\\python[^\\]*\.exe$') {
+            return $null
+        }
+        return $Trimmed
+    } catch {
+        return $null
+    } finally {
+        $ErrorActionPreference = $PrevEap
+    }
+}
+
+$ResolvedPy = $null
+if ($PSBoundParameters.ContainsKey('PythonExe')) {
+    $CandidatePath = $null
+    if (Test-Path -LiteralPath $PythonExe -PathType Leaf) {
+        $CandidatePath = (Resolve-Path -LiteralPath $PythonExe).ProviderPath
+    } else {
+        $Cmd = Get-Command $PythonExe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($Cmd) {
+            $CandidatePath = $Cmd.Source
+        }
+    }
+    $ResolvedPy = Test-ValidPythonExe -Candidate $CandidatePath
+    if (-not $ResolvedPy) {
+        throw "指定的 Python 不可用或低于 3.9（请勿使用 WindowsApps 商店占位符）：$PythonExe"
+    }
+} else {
+    $PyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($PyLauncher) {
+        $ResolvedPy = Test-ValidPythonExe -Candidate $PyLauncher.Source -PrefixArgs @("-3")
+    }
+    if (-not $ResolvedPy) {
+        $PyCmds = Get-Command python -All -CommandType Application -ErrorAction SilentlyContinue
+        foreach ($Cmd in $PyCmds) {
+            $ResolvedPy = Test-ValidPythonExe -Candidate $Cmd.Source
+            if ($ResolvedPy) {
+                break
+            }
+        }
+    }
+    if (-not $ResolvedPy) {
+        $VenvCandidates = Get-ChildItem -Path (Join-Path $RepoRoot "collectors\cn") -Filter "python.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\.venv\Scripts\python.exe" }
+        foreach ($VenvPy in $VenvCandidates) {
+            $ResolvedPy = Test-ValidPythonExe -Candidate $VenvPy.FullName
+            if ($ResolvedPy) {
+                break
+            }
+        }
+    }
+    if (-not $ResolvedPy) {
+        throw "未找到可用的 Python >= 3.9（已跳过 Microsoft Store 占位符），请安装 python.org 官方版本或通过 -PythonExe 指定路径。"
+    }
 }
 
 $ArgParts = @(

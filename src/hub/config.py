@@ -149,6 +149,21 @@ class HubConfig:
         return [c for c in targets if c.id in wanted]
 
 
+def _read_config_text(path: Path) -> str:
+    """读取配置文件文本：剥离 UTF-8 BOM，并明确拒绝 UTF-16 或非法 UTF-8 文件。"""
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw[:200]:
+        raise ValueError(f"配置文件 {path.name} 疑似 UTF-16 编码，请另存为 UTF-8 编码")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError(f"配置文件 {path.name} 不是有效的 UTF-8 编码，请另存为 UTF-8 编码") from None
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def load_hub_config(
     *,
     repo_root: Optional[Path] = None,
@@ -159,7 +174,7 @@ def load_hub_config(
 ) -> HubConfig:
     root = detect_repo_root(repo_root)
     registry_path = root / "registry" / "collectors.yaml"
-    registry_data = loads_yaml_or_json(registry_path.read_text(encoding="utf-8"))
+    registry_data = loads_yaml_or_json(_read_config_text(registry_path))
 
     # 本机私有配置查找顺序：显式参数 -> COLLECTOR_HUB_CONFIG -> registry/node.local.yaml -> registry/node.local.json
     node_cfg_data: Dict[str, Any] = {}
@@ -168,14 +183,14 @@ def load_hub_config(
         explicit = Path(node_config_path).expanduser()
         if not explicit.is_file():
             raise FileNotFoundError(f"指定的节点配置文件不存在: {node_config_path}")
-        loaded = loads_yaml_or_json(explicit.read_text(encoding="utf-8"))
+        loaded = loads_yaml_or_json(_read_config_text(explicit))
         if isinstance(loaded, dict):
             node_cfg_data = loaded
     elif env_cfg:
         explicit_env = Path(env_cfg).expanduser()
         if not explicit_env.is_file():
             raise FileNotFoundError(f"环境变量 COLLECTOR_HUB_CONFIG 指定的配置文件不存在: {env_cfg}")
-        loaded = loads_yaml_or_json(explicit_env.read_text(encoding="utf-8"))
+        loaded = loads_yaml_or_json(_read_config_text(explicit_env))
         if isinstance(loaded, dict):
             node_cfg_data = loaded
     else:
@@ -184,7 +199,7 @@ def load_hub_config(
             root / "registry" / "node.local.json",
         ):
             if candidate.is_file():
-                loaded = loads_yaml_or_json(candidate.read_text(encoding="utf-8"))
+                loaded = loads_yaml_or_json(_read_config_text(candidate))
                 if isinstance(loaded, dict):
                     node_cfg_data = loaded
                     break
@@ -209,9 +224,9 @@ def load_hub_config(
         or os.environ.get("COLLECTOR_DELIVERABLE_ROOT")
         or str(node_cfg_data.get("deliverable_root") or "").strip()
     )
-    if any(ch in raw_deliverable for ch in ("\n", "\r", "\t")):
+    if _has_control_chars(raw_deliverable):
         raise ValueError(
-            "deliverable_root 包含非法控制字符（如 \\n/\\r/\\t）；Windows 路径请在 YAML 中使用单引号 'C:\\...' 或正斜杠 C:/..."
+            "deliverable_root 包含非法控制字符（如 \\n/\\r/\\t/\\b/\\f 等控制字符）；Windows 路径请在 YAML 中使用单引号 'C:\\...' 或正斜杠 C:/..."
         )
     deliverable_root = Path(raw_deliverable).expanduser().resolve() if raw_deliverable else None
 
@@ -220,9 +235,9 @@ def load_hub_config(
         or os.environ.get("COLLECTOR_STATE_ROOT")
         or str(node_cfg_data.get("state_root") or "").strip()
     )
-    if any(ch in raw_state for ch in ("\n", "\r", "\t")):
+    if _has_control_chars(raw_state):
         raise ValueError(
-            "state_root 包含非法控制字符（如 \\n/\\r/\\t）；Windows 路径请在 YAML 中使用单引号 'C:\\...' 或正斜杠 C:/..."
+            "state_root 包含非法控制字符（如 \\n/\\r/\\t/\\b/\\f 等控制字符）；Windows 路径请在 YAML 中使用单引号 'C:\\...' 或正斜杠 C:/..."
         )
     state_root = Path(raw_state).expanduser().resolve() if raw_state else default_state_root()
     if deliverable_root is not None and (

@@ -95,7 +95,11 @@ def _load_all_runs(cfg: HubConfig, current: datetime) -> List[Dict[str, Any]]:
                 continue
             if not _VALID_RUN_FILE_RE.match(jsonl.name) or jsonl.name not in allowed_names:
                 continue
-            for line in jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                content = jsonl.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in content.splitlines():
                 stripped = line.strip()
                 if not stripped:
                     continue
@@ -124,8 +128,8 @@ def _load_node_profiles(cfg: HubConfig) -> Dict[str, Dict[str, Any]]:
         pfile = node_dir / "node_profile.json"
         if pfile.is_file():
             try:
-                profiles[node_dir.name] = json.loads(pfile.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+                profiles[node_dir.name] = json.loads(pfile.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
     return profiles
 

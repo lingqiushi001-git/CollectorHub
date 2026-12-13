@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 HttpFetchFn = Callable[[str, float], tuple[int, str]]
 
 _ISO2_RE = re.compile(r"^[A-Z]{2}$")
-_CN_ALIASES = {"CHINA", "PEOPLE'S REPUBLIC OF CHINA", "PRC", "CN"}
+_CN_ALIASES = {"CHINA", "PEOPLE'S REPUBLIC OF CHINA", "PRC", "CN", "中国"}
 
 
 def _normalize_country_code(raw: Any) -> Optional[str]:
@@ -82,7 +82,11 @@ def check_vpn_gate(
     max_retries: int = 1,
 ) -> VpnGateResult:
     fetcher = fetch_fn or _default_fetch
-    blocked = {c.strip().upper() for c in blocked_country_codes if isinstance(c, str) and c.strip()}
+    blocked = {
+        (_normalize_country_code(c) or c.strip().upper())
+        for c in blocked_country_codes
+        if isinstance(c, str) and c.strip()
+    }
     retries = max(0, int(max_retries))
 
     country_code: Optional[str] = None

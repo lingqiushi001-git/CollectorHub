@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .contract import Code, CollectorError
 from .layout import Layout
@@ -216,7 +216,14 @@ def _load(args, env):
     if not valid_profile(profile) or (not source and profile != selection):
         raise ValueError("profile mismatch")
     paths = PrivatePaths(home, profile)
-    ZoneInfo(values["runtime"]["timezone"])
+    try:
+        ZoneInfo(values["runtime"]["timezone"])
+    except ZoneInfoNotFoundError:
+        try:
+            ZoneInfo("UTC")
+        except ZoneInfoNotFoundError:
+            raise CollectorError(Code.BROWSER_UNAVAILABLE, "TZDATA_UNAVAILABLE") from None
+        raise
     dispatch = values["dispatch"]
     if dispatch["min_image_quota_per_batch"] > dispatch["batch_max_notes"] or any(
         dispatch[key][0] > dispatch[key][1] for key in ("interval_video_sec", "interval_image_sec")
@@ -239,6 +246,8 @@ def _load(args, env):
 def load_config(args, env=None):
     try:
         return _load(args, os.environ if env is None else env)
+    except CollectorError:
+        raise
     except (OSError, RuntimeError, ValueError, KeyError, SyntaxError, TypeError):
         raise _invalid("CONFIG_VALIDATION_FAILED") from None
 

@@ -254,6 +254,8 @@ def _parse_dict(
 
 
 def loads_yaml_or_json(text: str, *, expand_env: bool = True) -> Any:
+    if text.startswith("\ufeff"):
+        text = text[1:]
     stripped = text.strip()
     if not stripped:
         return {}

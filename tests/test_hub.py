@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import io
 import json
 import os
@@ -10,7 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfoNotFoundError
 
 from hub.adapters import build_invocation, normalize_output
 from hub.aggregator import aggregate_all
@@ -19,7 +20,7 @@ from hub.cli import main as cli_main
 from hub.config import CollectorSpec, load_hub_config
 from hub.redact import redact_command, redact_text, redact_value
 from hub.runner import run_node_pipeline
-from hub.runtime import NodeRunLock, append_jsonl_durable, atomic_write_text
+from hub.runtime import NodeRunLock, append_jsonl_durable, atomic_write_text, resolve_tz
 from hub.vpn_gate import check_vpn_gate
 from hub.yaml_lite import loads_yaml_or_json
 
@@ -75,11 +76,13 @@ class TestYamlAndConfig(unittest.TestCase):
             resolved = cfg.resolve_collector_source(spec)
             self.assertIsNotNone(resolved, f"{spec.id} source should resolve inside Monorepo")
             self.assertTrue((resolved / "pyproject.toml").is_file())
-            inv = build_invocation(cfg, spec, resolved, "sync")
+            clean_env = {k: v for k, v in os.environ.items() if k != "XHS_LAYOUT"}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                inv = build_invocation(cfg, spec, resolved, "sync")
             self.assertEqual(inv.env.get("PYTHONUTF8"), "1")
             self.assertEqual(inv.env.get("PYTHONIOENCODING"), "utf-8")
             if spec.adapter == "xhs":
-                self.assertEqual(inv.env.get("XHS_LAYOUT"), "custom")
+                self.assertNotIn("XHS_LAYOUT", inv.env)
 
         # 校验 collectors.yaml 与 layout_map.example.yaml 10 平台路径一致
         layout_platforms = layout["platforms"]
@@ -409,7 +412,7 @@ class TestRunnerCatalogAndAggregator(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            noon_bj = datetime(2026, 12, 11, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            noon_bj = datetime(2026, 12, 11, 12, 0, tzinfo=resolve_tz("Asia/Shanghai"))
             agg = aggregate_all(mac_cfg, now=noon_bj, write_weekly=True)
             snap = json.loads((deliverable / agg["snapshot_rel_path"]).read_text(encoding="utf-8"))
             self.assertEqual(snap["platforms"]["wechat"]["today_new"], 7)
@@ -484,7 +487,7 @@ class TestRunnerCatalogAndAggregator(unittest.TestCase):
             )
             runs_dir = deliverable / "02-运行摘要" / "内容采集" / "ops" / "runs" / "win-cn"
             runs_dir.mkdir(parents=True, exist_ok=True)
-            now = datetime(2026, 12, 11, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            now = datetime(2026, 12, 11, 12, 0, tzinfo=resolve_tz("Asia/Shanghai"))
             # 同一 run_id 重复两次 + 1 条无 action_required 的 red 记录
             rec1 = {
                 "schema_version": "ops-run/v1",
@@ -755,7 +758,7 @@ class TestPhase1Fixes(unittest.TestCase):
 
             # 防御性校验：即使历史流水中已混入 dry_run=true 记录，aggregator 也必须忽略
             runs_dir.mkdir(parents=True, exist_ok=True)
-            now = datetime(2026, 12, 11, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            now = datetime(2026, 12, 11, 12, 0, tzinfo=resolve_tz("Asia/Shanghai"))
             month_file = runs_dir / "2026-12.jsonl"
             real_fail = {
                 "schema_version": "ops-run/v1",
@@ -1063,7 +1066,7 @@ class TestPhase2Fixes(unittest.TestCase):
                 deliverable_root_override=str(deliverable),
                 state_root_override=str(state_dir),
             )
-            now = datetime(2026, 12, 13, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=resolve_tz("Asia/Shanghai"))
 
             # 1) win-cn 三个平台历史成功，但 mac-intl 出现 VPN 门禁熔断 -> 全局应为 red
             win_runs_dir = deliverable / "02-运行摘要" / "内容采集" / "ops" / "runs" / "win-cn"
@@ -1239,7 +1242,15 @@ class TestPhase3Fixes(unittest.TestCase):
                 self.assertEqual(code, 12)
 
             io_lock = state_dir / "locks" / "io_err.lock"
-            with mock.patch("fcntl.flock", side_effect=OSError(errno.EIO, "io failure")):
+            if sys.platform.startswith("win"):
+                import msvcrt
+
+                patch_ctx = mock.patch.object(
+                    msvcrt, "locking", side_effect=OSError(errno.EIO, "io failure")
+                )
+            else:
+                patch_ctx = mock.patch("fcntl.flock", side_effect=OSError(errno.EIO, "io failure"))
+            with patch_ctx:
                 with self.assertRaises(OSError) as ctx:
                     with NodeRunLock(io_lock):
                         pass
@@ -1428,7 +1439,7 @@ class TestPhase4RemainingP1(unittest.TestCase):
             state_dir = tmp_path / "state"
             runs_dir = deliverable / "02-运行摘要" / "内容采集" / "ops" / "runs" / "win-cn"
             runs_dir.mkdir(parents=True, exist_ok=True)
-            now = datetime(2026, 12, 13, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=resolve_tz("Asia/Shanghai"))
             valid_rec = {
                 "schema_version": "ops-run/v1",
                 "run_id": "ok_1",
@@ -1673,6 +1684,213 @@ class TestPhase5P2Optimizations(unittest.TestCase):
                     ]
                 )
             self.assertEqual(code, 50)
+
+
+class TestPhase6WindowsHardening(unittest.TestCase):
+    def test_p1_01_xhs_layout_not_forced_and_explicit_env_passthrough(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(tmp_path / "90-自动运行"),
+                state_root_override=str(tmp_path / "state"),
+            )
+            xhs_spec = next(c for c in cfg.collectors if c.id == "xhs")
+            xhs_dir = cfg.resolve_collector_source(xhs_spec)
+            self.assertIsNotNone(xhs_dir)
+
+            base_env = {k: v for k, v in os.environ.items() if k != "XHS_LAYOUT"}
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                inv = build_invocation(cfg, xhs_spec, xhs_dir, "doctor")
+                self.assertNotIn("XHS_LAYOUT", inv.env)
+
+            with mock.patch.dict(os.environ, {**base_env, "XHS_LAYOUT": "custom"}, clear=True):
+                inv_custom = build_invocation(cfg, xhs_spec, xhs_dir, "doctor")
+                self.assertEqual(inv_custom.env.get("XHS_LAYOUT"), "custom")
+
+    def test_p1_02_utf8_bom_utf16_rejection_and_c0_control_char_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bom_cfg = tmp_path / "node_bom.yaml"
+            bom_cfg.write_bytes(b"\xef\xbb\xbfnode_id: \"mac-intl\"\ntimezone: \"Asia/Shanghai\"\n")
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_config_path=bom_cfg,
+                state_root_override=str(tmp_path / "state"),
+            )
+            self.assertEqual(cfg.node_id, "mac-intl")
+
+            utf16_cfg = tmp_path / "node_utf16.yaml"
+            utf16_cfg.write_bytes('node_id: "win-cn"\n'.encode("utf-16"))
+            with self.assertRaises(ValueError):
+                load_hub_config(
+                    repo_root=REPO_ROOT,
+                    node_config_path=utf16_cfg,
+                    state_root_override=str(tmp_path / "state"),
+                )
+
+            bad_ctrl_cfg = tmp_path / "node_ctrl.yaml"
+            bad_ctrl_cfg.write_text(
+                'node_id: "win-cn"\ndeliverable_root: "C:\\backup\\file"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_hub_config(
+                    repo_root=REPO_ROOT,
+                    node_config_path=bad_ctrl_cfg,
+                    state_root_override=str(tmp_path / "state"),
+                )
+
+    def test_p1_08_catalog_skips_symlink_dir_and_isolates_escaping_symlink_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            outside = tmp_path / "outside-secret"
+            outside.mkdir(parents=True, exist_ok=True)
+            (outside / "leak.md").write_text("# Secret Leak\n", encoding="utf-8")
+
+            wechat_dir = deliverable / "01-采集产物" / "公众号" / "文章类"
+            wechat_dir.mkdir(parents=True, exist_ok=True)
+            (wechat_dir / "normal.md").write_text("# Normal Article\n", encoding="utf-8")
+
+            try:
+                (wechat_dir / "linked_dir").symlink_to(outside, target_is_directory=True)
+                (wechat_dir / "escape.md").symlink_to(outside / "leak.md")
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"当前环境不支持创建符号链接: {exc}")
+
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(tmp_path / "state"),
+            )
+            spec = next(c for c in cfg.collectors if c.id == "wechat")
+            res = scan_platform_catalog(cfg, spec)
+            self.assertEqual(res["indexed_items"], 1)
+            self.assertEqual(res["read_errors"], 1)
+            self.assertFalse(res["complete"])
+
+    def test_p2_01_atomic_write_text_uses_lf_matching_manifest_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            wechat_dir = deliverable / "01-采集产物" / "公众号" / "文章类"
+            wechat_dir.mkdir(parents=True, exist_ok=True)
+            (wechat_dir / "a.md").write_text("# Title A\n", encoding="utf-8")
+            (wechat_dir / "b.md").write_text("# Title B\n", encoding="utf-8")
+
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(tmp_path / "state"),
+            )
+            spec = next(c for c in cfg.collectors if c.id == "wechat")
+            res = scan_platform_catalog(cfg, spec)
+            self.assertEqual(res["indexed_items"], 2)
+
+            shard_bytes = (deliverable / res["shard_rel_path"]).read_bytes()
+            self.assertNotIn(b"\r\n", shard_bytes)
+            manifest = json.loads((deliverable / res["manifest_rel_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(hashlib.sha256(shard_bytes).hexdigest(), manifest["sha256"])
+
+    def test_p2_02_redact_windows_case_and_escaped_backslash_and_no_basic_false_positive(self):
+        self.assertEqual(redact_text("Basic authentication failed"), "Basic authentication failed")
+        auth_masked = redact_text("Authorization: Basic dXNlcjpwYXNz")
+        self.assertNotIn("dXNlcjpwYXNz", auth_masked)
+        self.assertIn("[REDACTED]", auth_masked)
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\Users\Apollo\AppData\Local"}):
+            sample = r"failed at c:\users\apollo\appdata\local\xhs and C:\\Users\\APOLLO\\AppData\\Local\\cache"
+            masked = redact_text(sample)
+            self.assertNotIn("apollo", masked.lower())
+            self.assertIn("~", masked)
+
+    def test_p2_03_vpn_gate_normalizes_blocked_country_names(self):
+        def cn_fetch(url: str, timeout: float):
+            if "ip.sb" in url:
+                return 200, json.dumps({"country_code": "CN", "ip": "114.114.114.114"})
+            return 204, ""
+
+        for blocked_entry in ("China", "中国"):
+            res = check_vpn_gate(
+                probe_urls=["https://api.ip.sb/geoip"],
+                blocked_country_codes=[blocked_entry],
+                connectivity_check_urls=["https://www.youtube.com/generate_204"],
+                fetch_fn=cn_fetch,
+            )
+            self.assertFalse(res.ok)
+            self.assertEqual(res.exit_code, 11)
+
+    def test_p2_10_aggregator_handles_corrupted_profile_bytes_without_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            win_ops = deliverable / "02-运行摘要" / "内容采集" / "ops" / "nodes" / "win-cn"
+            win_ops.mkdir(parents=True, exist_ok=True)
+            (win_ops / "node_profile.json").write_bytes(b"\xff\xfeinvalid-json")
+
+            mac_cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="mac-intl",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(tmp_path / "state"),
+            )
+            agg = aggregate_all(mac_cfg, now=datetime(2026, 12, 13, 12, 0, tzinfo=resolve_tz("Asia/Shanghai")))
+            self.assertTrue(agg["ok"])
+
+    def test_p1_10_xhs_missing_tzdata_maps_to_exit_11(self):
+        xhs_src = str(REPO_ROOT / "collectors" / "cn" / "xhs" / "src")
+        added = False
+        if xhs_src not in sys.path:
+            sys.path.insert(0, xhs_src)
+            added = True
+        try:
+            from types import SimpleNamespace
+            from xhs_collector import config as xhs_config
+            from xhs_collector.contract import Code, CollectorError
+
+            with tempfile.TemporaryDirectory() as tmp:
+                args = SimpleNamespace(
+                    profile="default",
+                    config=None,
+                    output_dir=str(Path(tmp) / "out"),
+                    timezone="Asia/Shanghai",
+                    layout=None,
+                    video_dir=None,
+                    image_dir=None,
+                    ledger_md=None,
+                    ledger_xlsx=None,
+                    browser_channel=None,
+                    browser_executable=None,
+                    headless=None,
+                    mode=None,
+                    safety_min_ratio=None,
+                    max_pages=None,
+                )
+                env = {"XHS_HOME": str(Path(tmp) / "home")}
+
+                with mock.patch.object(
+                    xhs_config, "ZoneInfo", side_effect=ZoneInfoNotFoundError("no tzdata")
+                ):
+                    with self.assertRaises(CollectorError) as ctx_missing:
+                        xhs_config.load_config(args, env=env)
+                    self.assertEqual(int(ctx_missing.exception.code), int(Code.BROWSER_UNAVAILABLE))
+
+                def only_utc_valid(name: str):
+                    if name == "UTC":
+                        return timezone.utc
+                    raise ZoneInfoNotFoundError(name)
+
+                args_bad_tz = SimpleNamespace(**{**vars(args), "timezone": "Invalid/Timezone"})
+                with mock.patch.object(xhs_config, "ZoneInfo", side_effect=only_utc_valid):
+                    with self.assertRaises(CollectorError) as ctx_bad:
+                        xhs_config.load_config(args_bad_tz, env=env)
+                    self.assertEqual(int(ctx_bad.exception.code), int(Code.CONFIG_INVALID))
+        finally:
+            if added and xhs_src in sys.path:
+                sys.path.remove(xhs_src)
 
 
 if __name__ == "__main__":
