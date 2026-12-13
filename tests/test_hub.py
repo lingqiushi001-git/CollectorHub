@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1891,6 +1892,46 @@ class TestPhase6WindowsHardening(unittest.TestCase):
         finally:
             if added and xhs_src in sys.path:
                 sys.path.remove(xhs_src)
+
+    def test_p1_06_windows_ps1_bom_and_powershell51_guards(self):
+        for rel in ("deploy/windows/register_task.ps1", "deploy/windows/run_win_cn.ps1"):
+            raw = (REPO_ROOT / rel).read_bytes()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"{rel} 必须保留 UTF-8 BOM 以兼容 PowerShell 5.1")
+            raw.decode("utf-8-sig")
+
+        ps_text = (REPO_ROOT / "deploy" / "windows" / "register_task.ps1").read_text(encoding="utf-8-sig")
+        self.assertNotIn('sys.executable)" 2>$null | Select-Object -First 1', ps_text)
+        self.assertIn("$RealExit = $LASTEXITCODE", ps_text)
+        self.assertIn("IsNullOrWhiteSpace($RealPath)", ps_text)
+        self.assertIn("TrimEnd('\\', '/')", ps_text)
+        self.assertIn("Get-Command $PythonExe -All -CommandType Application", ps_text)
+
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("shell: powershell", ci_text)
+        self.assertIn("Test-ValidPythonExe", ci_text)
+
+        if sys.platform.startswith("win") and shutil.which("powershell"):
+            script = (
+                "$ErrorActionPreference='Stop';"
+                "$t=$null;$e=$null;"
+                "$p=(Resolve-Path 'deploy/windows/register_task.ps1').ProviderPath;"
+                "$ast=[System.Management.Automation.Language.Parser]::ParseFile($p,[ref]$t,[ref]$e);"
+                "if($e.Count -gt 0){throw 'AST parse failed'};"
+                "$fn=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ValidPythonExe'},$true);"
+                "Invoke-Expression $fn.Extent.Text;"
+                "$ok=Test-ValidPythonExe -Candidate $args[0];"
+                "if(-not $ok){throw 'valid python rejected'};"
+                "$bad=Test-ValidPythonExe -Candidate 'C:\\Users\\ci\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe';"
+                "if($bad){throw 'WindowsApps stub not rejected'}"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script, sys.executable],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

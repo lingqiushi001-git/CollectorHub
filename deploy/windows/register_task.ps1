@@ -31,8 +31,16 @@ if ($SyncTime -notmatch '^(?:[01]\d|2[0-3]):[0-5]\d$') {
     throw "SyncTime 格式非法（必须为 HH:mm，24 小时制）：$SyncTime"
 }
 
-if ($DeliverableRoot -and -not (Test-Path -LiteralPath $DeliverableRoot -PathType Container)) {
-    throw "指定的 DeliverableRoot 目录不存在：$DeliverableRoot"
+if ($DeliverableRoot) {
+    if (-not (Test-Path -LiteralPath $DeliverableRoot -PathType Container)) {
+        throw "指定的 DeliverableRoot 目录不存在：$DeliverableRoot"
+    }
+    $ResolvedDeliverable = (Resolve-Path -LiteralPath $DeliverableRoot).ProviderPath
+    # 去除非盘符根目录的尾随反斜杠，避免拼接 `"-DeliverableRoot" "C:\path\"` 时触发 Windows 命令行 `\"` 引号转义
+    if ($ResolvedDeliverable -notmatch '^[A-Za-z]:\\$') {
+        $ResolvedDeliverable = $ResolvedDeliverable.TrimEnd('\', '/')
+    }
+    $DeliverableRoot = $ResolvedDeliverable
 }
 
 function Test-ValidPythonExe {
@@ -53,11 +61,16 @@ function Test-ValidPythonExe {
         if ($LASTEXITCODE -ne 0) {
             return $null
         }
-        $RealPath = (& $Candidate @PrefixArgs -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -ne 0 -or -not $RealPath) {
+        # 注意：Windows PowerShell 5.1 中 `Select-Object -First 1` 会因提前停止管道
+        # 把 $LASTEXITCODE 污染为 -1，导致合法 Python 被误判为不可用。
+        # 这里改为先完成原生命令并立即取退出码，再取首行输出并判空。
+        $RealLines = @(& $Candidate @PrefixArgs -c "import sys; print(sys.executable)" 2>$null)
+        $RealExit = $LASTEXITCODE
+        $RealPath = if ($RealLines.Count -gt 0) { [string]$RealLines[0] } else { $null }
+        if ($RealExit -ne 0 -or [string]::IsNullOrWhiteSpace($RealPath)) {
             return $null
         }
-        $Trimmed = $RealPath.ToString().Trim()
+        $Trimmed = $RealPath.Trim()
         if ($Trimmed -match '\\WindowsApps\\python[^\\]*\.exe$') {
             return $null
         }
@@ -71,16 +84,18 @@ function Test-ValidPythonExe {
 
 $ResolvedPy = $null
 if ($PSBoundParameters.ContainsKey('PythonExe')) {
-    $CandidatePath = $null
     if (Test-Path -LiteralPath $PythonExe -PathType Leaf) {
         $CandidatePath = (Resolve-Path -LiteralPath $PythonExe).ProviderPath
+        $ResolvedPy = Test-ValidPythonExe -Candidate $CandidatePath
     } else {
-        $Cmd = Get-Command $PythonExe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($Cmd) {
-            $CandidatePath = $Cmd.Source
+        $Cmds = @(Get-Command $PythonExe -All -CommandType Application -ErrorAction SilentlyContinue)
+        foreach ($Cmd in $Cmds) {
+            $ResolvedPy = Test-ValidPythonExe -Candidate $Cmd.Source
+            if ($ResolvedPy) {
+                break
+            }
         }
     }
-    $ResolvedPy = Test-ValidPythonExe -Candidate $CandidatePath
     if (-not $ResolvedPy) {
         throw "指定的 Python 不可用或低于 3.9（请勿使用 WindowsApps 商店占位符）：$PythonExe"
     }

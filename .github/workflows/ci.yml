@@ -29,6 +29,43 @@ jobs:
       - name: Check macOS launchd installer syntax
         if: runner.os != 'Windows'
         run: bash -n deploy/macos/install_launchd.sh
+      - name: Check Windows PowerShell 5.1 scripts (BOM, AST syntax, Test-ValidPythonExe)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($bomScript in @('deploy/windows/register_task.ps1', 'deploy/windows/run_win_cn.ps1')) {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $bomScript).ProviderPath)
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+              throw "Missing UTF-8 BOM in $bomScript (required for Windows PowerShell 5.1)"
+            }
+          }
+          foreach ($psScript in @('deploy/windows/register_task.ps1', 'deploy/windows/run_win_cn.ps1', 'collectors/cn/wechat/scripts/install.ps1')) {
+            $tokens = $null
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psScript).ProviderPath, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              throw "PowerShell syntax errors in ${psScript}: $($errors | ForEach-Object { $_.Message } | Out-String)"
+            }
+          }
+          $tokens = $null
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'deploy/windows/register_task.ps1').ProviderPath, [ref]$tokens, [ref]$errors)
+          $fnAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ValidPythonExe' }, $true)
+          if (-not $fnAst) {
+            throw 'Test-ValidPythonExe not found in register_task.ps1'
+          }
+          Invoke-Expression $fnAst.Extent.Text
+          $pyExe = (& python -c "import sys; print(sys.executable)").Trim()
+          $resolved = Test-ValidPythonExe -Candidate $pyExe
+          if (-not $resolved) {
+            throw "Test-ValidPythonExe rejected valid Python under PowerShell 5.1: $pyExe"
+          }
+          $rejected = Test-ValidPythonExe -Candidate 'C:\Users\ci\AppData\Local\Microsoft\WindowsApps\python.exe'
+          if ($rejected) {
+            throw "Test-ValidPythonExe failed to reject WindowsApps stub: $rejected"
+          }
+          Write-Host "PowerShell 5.1 checks passed (resolved=$resolved)"
       - name: Run wechat security & contract checks
         env:
           PYTHONPATH: collectors/cn/wechat/src
