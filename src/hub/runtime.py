@@ -42,7 +42,13 @@ def atomic_write_text(path: Path, content: str, *, retries: int = 4) -> None:
     """使用唯一临时文件名原子替换，并在 OneDrive 短暂锁定时进行指数退避重试。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
-    tmp.write_text(content, encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
 
     delays = (0.05, 0.1, 0.2, 0.4)
     attempt = 0
