@@ -58,4 +58,6 @@ def summarize(conn, profile, run_id=None, *, timezone_name="Asia/Shanghai", dail
             dispatch = dict(row) if row else None
             result["runs"] = {"sync": result["run"], "dispatch": dispatch}
             result["run"] = result["run"] or dispatch
+    if version >= 5:
+        result["summary_queue"] = db.summary_queue_counts(conn, profile)
     return result

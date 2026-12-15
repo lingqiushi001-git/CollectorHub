@@ -1934,6 +1934,43 @@ class TestPhase6WindowsHardening(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
+    def test_v030_xhs_queue_metrics_normalization(self):
+        cfg = load_hub_config(repo_root=REPO_ROOT, node_id_override="win-cn")
+        xhs = next(c for c in cfg.collectors if c.id == "xhs")
+        # 1. dispatch enqueued items should not be downgraded to no_change and should populate pending_queue
+        dispatch_payload = {
+            "exit_code": 0,
+            "code": "OK",
+            "metrics": {
+                "sync": {"new": 0},
+                "dispatch": {"processed": 2, "succeeded": 0, "failed": 0, "queued": 2, "dd_calls": 0},
+            },
+        }
+        res1 = normalize_output(xhs, "sync", 0, json.dumps(dispatch_payload), "")
+        self.assertEqual(res1.status, "ok")
+        self.assertEqual(res1.metrics["pending_queue"], 2)
+        self.assertEqual(res1.metrics["quota_used"], 0)
+
+        # 2. report with summary_queue reflects pending+failed when backlog is 0
+        report_payload = {
+            "exit_code": 0,
+            "code": "OK",
+            "metrics": {
+                "backlog": {"video": 0, "image": 0},
+                "summary_queue": {"pending": 3, "failed": 1, "done": 5},
+                "quality": {"done": 5},
+            },
+        }
+        res2 = normalize_output(xhs, "report", 0, json.dumps(report_payload), "")
+        self.assertEqual(res2.metrics["pending_queue"], 4)
+
+        # 3. xhs env allowlist passes ZHIPU_API_KEY / GLM_API_KEY for video fallback
+        resolved = cfg.resolve_collector_source(xhs)
+        with mock.patch.dict(os.environ, {"ZHIPU_API_KEY": "zhipu-test", "GLM_API_KEY": "glm-test"}, clear=True):
+            inv = build_invocation(cfg, xhs, resolved, "sync")
+        self.assertEqual(inv.env.get("ZHIPU_API_KEY"), "zhipu-test")
+        self.assertEqual(inv.env.get("GLM_API_KEY"), "glm-test")
+
 
 if __name__ == "__main__":
     unittest.main()

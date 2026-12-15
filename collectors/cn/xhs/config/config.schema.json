@@ -104,6 +104,7 @@
         "video_transcript": {
           "enum": [
             "dd",
+            "direct_vlm",
             "local_asr",
             "disabled"
           ]
@@ -111,12 +112,14 @@
         "image_extract": {
           "enum": [
             "dd",
+            "direct_vlm",
             "disabled"
           ]
         },
         "summary": {
           "enum": [
             "openai_compat",
+            "queue",
             "disabled"
           ]
         }
@@ -186,6 +189,27 @@
         },
         "api_key_env": {
           "type": "string",
+          "pattern": "^[A-Z_][A-Z0-9_]*$"
+        },
+        "video_base_url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "video_model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "video_api_key_env": {
+          "type": [
+            "string",
+            "null"
+          ],
           "pattern": "^[A-Z_][A-Z0-9_]*$"
         }
       }

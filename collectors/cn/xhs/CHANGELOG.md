@@ -2,6 +2,24 @@
 
 本文档记录各版本的主要变更，采用 Keep a Changelog 格式。
 
+## [0.3.0] - 2026-12-16
+
+### 新增
+
+- 新增视频去点点化直抓 Provider（`providers/direct_video.py`），支持 `capabilities.video_transcript: direct_vlm`（零显卡依赖），复用已登录会话下载 `.mp4` 至本机私有暂存目录并统一入队。
+- 升级 SQLite 至 v6（`summary_queue.video_path`），`queue export` 新增 `video_path` 与 `recommended_model`（视频默认建议 `GLM-5.3-Flash`），`queue apply` 与 `queue fallback-api` 落盘后自动清理 `.mp4`。
+- 扩展 `providers/llm_openai.py` 新增 `extract_and_summarize_video`（`video_url` Base64 内联），并支持独立视频端点配置（`llm.video_base_url`、`llm.video_model`、`llm.video_api_key_env`）。
+
+## [0.2.0] - 2026-12-16
+
+### 新增
+
+- 新增图文去点点化直抓 Provider（`providers/direct_image.py`），支持 `capabilities.image_extract: direct_vlm`，复用已登录浏览器会话抓取正文与轮播图至本机私有暂存目录（不消耗点点每日配额、不写入 OneDrive）。
+- 扩展 `providers/llm_openai.py` 支持 OpenAI 兼容多模态输入（`text` + `image_url` Base64 内联）与单次调用结构化产出原文提炼与核心总结。
+- 新增 SQLite v5 `summary_queue` 本地待总结队列、受控队列服务（`core/queue_service.py`）及 CLI 子命令：`queue export`、`queue apply`、`queue fallback-api`。
+- 新增 `capabilities.summary: queue` 模式，支持图文直抓与视频逐字稿统一入队，优先由 WorkBuddy 消费并在超时后自动触发 API 兜底。
+- 更新 `SKILL.md` 增加 WorkBuddy 多模态自动化接力规范与安全红线。
+
 ## [0.1.4] - 2026-12-04
 
 ### 新增

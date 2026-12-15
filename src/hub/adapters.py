@@ -163,8 +163,14 @@ def _base_env(spec: CollectorSpec, source_dir: Path) -> Dict[str, str]:
                 env[k] = v
     elif spec.adapter == "xhs":
         xhs_llm_var = os.environ.get("XHS_LLM_API_KEY_ENV", "").strip()
+        xhs_video_var = os.environ.get("XHS_LLM_VIDEO_API_KEY_ENV", "").strip()
+        extra_vars = {"OPENAI_API_KEY", "DEEPSEEK_API_KEY", "ZHIPU_API_KEY", "GLM_API_KEY"}
+        if xhs_llm_var:
+            extra_vars.add(xhs_llm_var)
+        if xhs_video_var:
+            extra_vars.add(xhs_video_var)
         for k, v in os.environ.items():
-            if k.startswith("XHS_") or k in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", xhs_llm_var):
+            if k.startswith("XHS_") or k in extra_vars:
                 env[k] = v
     elif spec.adapter == "zhihu":
         for k, v in os.environ.items():
@@ -423,6 +429,12 @@ def _normalize_xhs(
         pending_queue = sum(v for v in raw_backlog.values() if isinstance(v, int))
     else:
         pending_queue = int(raw_backlog or 0)
+    summary_queue = raw_metrics.get("summary_queue")
+    if pending_queue == 0 and isinstance(summary_queue, dict):
+        pending_queue = int(summary_queue.get("pending", 0) or 0) + int(summary_queue.get("failed", 0) or 0)
+    queued_now = int(disp_m.get("queued", raw_metrics.get("queued", 0)) or 0)
+    if pending_queue == 0 and queued_now > 0:
+        pending_queue = queued_now
 
     quality = (
         raw_metrics.get("quality")
@@ -457,7 +469,7 @@ def _normalize_xhs(
     if quota_used is None:
         quota_used = budget.get("used_calls")
 
-    if norm_exit == 0 and fetched_new == 0 and updated == 0:
+    if norm_exit == 0 and fetched_new == 0 and updated == 0 and queued_now == 0:
         status = "no_change"
 
     action_required = None

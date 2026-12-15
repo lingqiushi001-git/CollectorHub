@@ -35,14 +35,17 @@ class Draft:
 
 
 class RepairService:
-    def __init__(self, config, conn, *, extraction_factory=None, summary_provider=None,
-                 sleep_fn=None, rng=None, now_fn=None):
+    def __init__(self, config, conn, *, extraction_factory=None, direct_image_factory=None,
+                 direct_video_factory=None, summary_provider=None, sleep_fn=None, rng=None, now_fn=None):
         self.config = config
         self.conn = conn
         self.profile = config.paths.profile
         self.output = OutputService(config, conn)
-        self.dispatch_options = dict(extraction_factory=extraction_factory, summary_provider=summary_provider,
-                                     rng=rng, now_fn=now_fn)
+        self.dispatch_options = dict(
+            extraction_factory=extraction_factory, direct_image_factory=direct_image_factory,
+            direct_video_factory=direct_video_factory,
+            summary_provider=summary_provider, rng=rng, now_fn=now_fn,
+        )
         if sleep_fn is not None:
             self.dispatch_options["sleep_fn"] = sleep_fn
 

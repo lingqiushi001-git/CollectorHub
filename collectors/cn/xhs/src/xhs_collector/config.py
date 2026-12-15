@@ -25,7 +25,10 @@ DEFAULTS = {
         "interval_video_sec": [45, 60], "interval_image_sec": [30, 45],
         "breaker_consecutive_empty": 3, "cooldown_minutes": 60,
     },
-    "llm": {"base_url": None, "model": None, "api_key_env": "XHS_LLM_API_KEY"},
+    "llm": {
+        "base_url": None, "model": None, "api_key_env": "XHS_LLM_API_KEY",
+        "video_base_url": None, "video_model": None, "video_api_key_env": None,
+    },
     "sync": {"default_mode": "incremental", "safety_min_ratio": 0.95},
 }
 SCHEMA = json.loads(files("xhs_collector").joinpath("config.schema.json").read_text("utf-8"))
@@ -229,11 +232,12 @@ def _load(args, env):
         dispatch[key][0] > dispatch[key][1] for key in ("interval_video_sec", "interval_image_sec")
     ):
         raise ValueError("invalid dispatch limits")
-    base_url = values["llm"]["base_url"]
-    if base_url:
-        url = urlsplit(base_url)
-        if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.query or url.fragment:
-            raise ValueError("invalid model endpoint")
+    for endpoint_key in ("base_url", "video_base_url"):
+        base_url = values["llm"][endpoint_key]
+        if base_url:
+            url = urlsplit(base_url)
+            if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.query or url.fragment:
+                raise ValueError("invalid model endpoint")
     configured = values["runtime"]["output_dir"]
     root = Path(configured).expanduser().resolve() if configured else Path.cwd()
     if configured:

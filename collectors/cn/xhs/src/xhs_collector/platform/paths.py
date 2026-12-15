@@ -82,3 +82,7 @@ class PrivatePaths:
     @property
     def snapshots(self):
         return self.root / "snapshots"
+
+    @property
+    def staging(self):
+        return self.root / "staging"

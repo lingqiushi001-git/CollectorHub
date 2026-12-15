@@ -12,6 +12,7 @@ from .contract import Code, CollectorError, envelope
 from .core.dispatch_service import DispatchService
 from .core.output_service import OutputService
 from .core.quality_gate import NOTE_ID
+from .core.queue_service import QueueService
 from .core.repair_service import RepairService
 from .core.report_service import summarize
 from .core.sync_service import SyncService
@@ -22,6 +23,8 @@ from .platform.lock import hold_lock, lock_key, profile_lock
 from .platform.paths import valid_profile
 from .platform.secrets import redact
 from .providers.dd import DianDianProvider
+from .providers.direct_image import DirectImageProvider
+from .providers.direct_video import DirectVideoProvider
 from .store import ownership
 from .store.db import account, bind_account, database
 
@@ -50,7 +53,7 @@ def _parser():
     parser = Parser(prog="xhs-collector", parents=[common])
     verbs = parser.add_subparsers(dest="verb", required=True)
     commands = {}
-    for verb in ("doctor", "init", "auth", "sync", "dispatch", "run", "report", "repair"):
+    for verb in ("doctor", "init", "auth", "sync", "dispatch", "run", "report", "repair", "queue"):
         command = verbs.add_parser(verb, parents=[common])
         commands[(verb,)] = command
         if verb == "auth":
@@ -78,6 +81,24 @@ def _parser():
             writing.add_argument("--dry-run", dest="apply", action="store_false")
             writing.add_argument("--apply", action="store_true")
             command.set_defaults(apply=False)
+        elif verb == "queue":
+            queue = command.add_subparsers(dest="action", required=True)
+            export_cmd = queue.add_parser("export", parents=[common])
+            export_cmd.add_argument("--limit", type=_positive)
+            export_cmd.add_argument("--include-failed", action="store_true")
+            commands[(verb, "export")] = export_cmd
+
+            apply_cmd = queue.add_parser("apply", parents=[common])
+            source_group = apply_cmd.add_mutually_exclusive_group(required=True)
+            source_group.add_argument("--input")
+            source_group.add_argument("--stdin", action="store_true")
+            commands[(verb, "apply")] = apply_cmd
+
+            fallback_cmd = queue.add_parser("fallback-api", parents=[common])
+            fallback_cmd.add_argument("--stale-minutes", type=_non_negative, default=60)
+            fallback_cmd.add_argument("--limit", type=_positive)
+            fallback_cmd.add_argument("--include-failed", action="store_true")
+            commands[(verb, "fallback-api")] = fallback_cmd
     return parser, commands
 
 
@@ -86,6 +107,7 @@ def _help_target(argv, parser, commands):
         "--config", "--profile", "--output-dir", "--timezone", "--layout", "--video-dir", "--image-dir",
         "--ledger-md", "--ledger-xlsx", "--browser-channel", "--browser-executable", "--mode",
         "--safety-min-ratio", "--max-pages", "--run-id", "--max-notes", "--max-calls", "--what", "--note-id",
+        "--limit", "--input", "--stale-minutes",
     }
     tokens = []
     args = iter(argv)
@@ -113,6 +135,13 @@ def _positive(value):
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def _non_negative(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a non-negative integer")
     return number
 
 
@@ -197,7 +226,7 @@ def _doctor(config, result):
 def _init(config, result):
     paths = config.paths
     with _owned_database(config):
-        for directory in (paths.browser, paths.snapshots, paths.root / "logs"):
+        for directory in (paths.browser, paths.snapshots, paths.staging, paths.root / "logs"):
             directory.mkdir(parents=True, exist_ok=True)
         created = write_initial_config(config)
     result["metrics"] = {
@@ -277,26 +306,45 @@ def _sync(config, result, fetcher_factory, *, max_pages=None):
             service.sync(fetcher, result["run_id"], result["metrics"], max_pages=max_pages)
 
 
-def _extractor(config, conn, stack, fetcher_factory, dian_factory, *, session=None):
+def _ensure_session(config, conn, stack, fetcher_factory, holder):
     current = account(conn, config.paths.profile)
     if not current:
         raise CollectorError(Code.AUTH_REQUIRED, "PROFILE_NOT_BOUND")
-    if session is None:
+    if holder["session"] is None:
         session = stack.enter_context(fetcher_factory(config.values["browser"], config.paths.browser))
         validate_uid(current["uid"], session.identify())
+        holder["session"] = session
+    return holder["session"]
+
+
+def _extractor(config, conn, stack, fetcher_factory, dian_factory, holder):
+    session = _ensure_session(config, conn, stack, fetcher_factory, holder)
     return dian_factory(config.values, session.client, session.origin)
 
 
-def _dispatch(args, config, result, fetcher_factory, dian_factory, summary_provider):
+def _direct_image(config, conn, stack, fetcher_factory, direct_factory, holder):
+    session = _ensure_session(config, conn, stack, fetcher_factory, holder)
+    return direct_factory(config.values, session.client, session.origin, staging_root=config.paths.staging)
+
+
+def _direct_video(config, conn, stack, fetcher_factory, direct_video_factory, holder):
+    session = _ensure_session(config, conn, stack, fetcher_factory, holder)
+    return direct_video_factory(config.values, session.client, session.origin, staging_root=config.paths.staging)
+
+
+def _dispatch(args, config, result, fetcher_factory, dian_factory, direct_factory, direct_video_factory, summary_provider):
     with _output_database(config) as conn, ExitStack() as stack:
+        holder = {"session": None}
         service = DispatchService(
             config, conn, summary_provider=summary_provider,
-            extraction_factory=lambda: _extractor(config, conn, stack, fetcher_factory, dian_factory),
+            extraction_factory=lambda: _extractor(config, conn, stack, fetcher_factory, dian_factory, holder),
+            direct_image_factory=lambda: _direct_image(config, conn, stack, fetcher_factory, direct_factory, holder),
+            direct_video_factory=lambda: _direct_video(config, conn, stack, fetcher_factory, direct_video_factory, holder),
         )
         service.run(result["run_id"], result["metrics"], max_notes=args.max_notes, max_calls=args.max_calls)
 
 
-def _daily(args, config, result, fetcher_factory, dian_factory, summary_provider):
+def _daily(args, config, result, fetcher_factory, dian_factory, direct_factory, direct_video_factory, summary_provider):
     metrics, stages = result["metrics"], result["stages"]
     stage = "sync"
     try:
@@ -312,10 +360,17 @@ def _daily(args, config, result, fetcher_factory, dian_factory, summary_provider
             stages["sync"] = "OK"
             stage = "dispatch"
             metrics["dispatch"] = {}
+            holder = {"session": session}
             dispatch = DispatchService(
                 config, conn, summary_provider=summary_provider,
                 extraction_factory=lambda: _extractor(
-                    config, conn, stack, fetcher_factory, dian_factory, session=session,
+                    config, conn, stack, fetcher_factory, dian_factory, holder,
+                ),
+                direct_image_factory=lambda: _direct_image(
+                    config, conn, stack, fetcher_factory, direct_factory, holder,
+                ),
+                direct_video_factory=lambda: _direct_video(
+                    config, conn, stack, fetcher_factory, direct_video_factory, holder,
                 ),
             )
             dispatch.run(result["run_id"], metrics["dispatch"], max_notes=args.max_notes, max_calls=args.max_calls)
@@ -334,7 +389,7 @@ def _daily(args, config, result, fetcher_factory, dian_factory, summary_provider
         raise
 
 
-def _repair(args, config, result, fetcher_factory, dian_factory, summary_provider):
+def _repair(args, config, result, fetcher_factory, dian_factory, direct_factory, direct_video_factory, summary_provider):
     _require_output(config)
     if not args.apply:
         if ownership.conflicts(config.paths, config.layout.root):
@@ -343,11 +398,75 @@ def _repair(args, config, result, fetcher_factory, dian_factory, summary_provide
             RepairService(config, conn).run(args.what, result["run_id"], result["metrics"], note_id=args.note_id)
         return
     with _output_database(config) as conn, ExitStack() as stack:
+        holder = {"session": None}
         repair = RepairService(
             config, conn, summary_provider=summary_provider,
-            extraction_factory=lambda: _extractor(config, conn, stack, fetcher_factory, dian_factory),
+            extraction_factory=lambda: _extractor(config, conn, stack, fetcher_factory, dian_factory, holder),
+            direct_image_factory=lambda: _direct_image(config, conn, stack, fetcher_factory, direct_factory, holder),
+            direct_video_factory=lambda: _direct_video(config, conn, stack, fetcher_factory, direct_video_factory, holder),
         )
         repair.run(args.what, result["run_id"], result["metrics"], apply=True, note_id=args.note_id)
+
+
+def _read_queue_payload(args):
+    max_bytes = 10 * 1024 * 1024
+    if getattr(args, "stdin", False):
+        raw = sys.stdin.read(max_bytes + 1)
+    else:
+        try:
+            with open(args.input, "r", encoding="utf-8-sig") as stream:
+                raw = stream.read(max_bytes + 1)
+        except OSError:
+            raise CollectorError(Code.CONFIG_INVALID, "QUEUE_INPUT_UNREADABLE") from None
+    if len(raw) > max_bytes:
+        raise CollectorError(Code.CONFIG_INVALID, "QUEUE_PAYLOAD_TOO_LARGE")
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        raise CollectorError(Code.CONFIG_INVALID, "INVALID_QUEUE_PAYLOAD") from None
+    if isinstance(parsed, dict):
+        if "items" in parsed:
+            items = parsed["items"]
+        else:
+            items = [parsed]
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        raise CollectorError(Code.CONFIG_INVALID, "INVALID_QUEUE_PAYLOAD")
+    if not isinstance(items, list):
+        raise CollectorError(Code.CONFIG_INVALID, "INVALID_QUEUE_PAYLOAD")
+    return items
+
+
+def _queue(args, config, result, summary_provider):
+    if args.action == "export":
+        with database(config.paths.db, readonly=True) as conn:
+            if conn is None:
+                result["metrics"] = {"count": 0, "tasks": []}
+                return
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version < 5:
+                result["metrics"] = {"count": 0, "tasks": []}
+                return
+            result["metrics"] = QueueService(config, conn).export_tasks(
+                limit=getattr(args, "limit", None),
+                include_failed=getattr(args, "include_failed", False),
+            )
+        return
+    if args.action == "apply":
+        items = _read_queue_payload(args)
+        with _output_database(config) as conn:
+            QueueService(config, conn, summary_provider=summary_provider).apply_results(items, result["metrics"])
+        return
+    if args.action == "fallback-api":
+        with _output_database(config) as conn:
+            QueueService(config, conn, summary_provider=summary_provider).fallback_api(
+                result["metrics"],
+                stale_minutes=args.stale_minutes,
+                limit=getattr(args, "limit", None),
+                include_failed=getattr(args, "include_failed", False),
+            )
+        return
 
 
 def _emit(result, as_json):
@@ -361,7 +480,9 @@ def _emit(result, as_json):
             print(json.dumps(result["metrics"], ensure_ascii=True, indent=2))
 
 
-def main(argv=None, *, fetcher_factory=browser_session, dian_factory=DianDianProvider, summary_provider=None):
+def main(argv=None, *, fetcher_factory=browser_session, dian_factory=DianDianProvider,
+         direct_image_factory=DirectImageProvider, direct_video_factory=DirectVideoProvider,
+         summary_provider=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     as_json = any(arg == "--json" or arg.startswith("--json=") for arg in argv)
     debug = ("--debug" in argv) or (os.environ.get("XHS_DEBUG", "").strip().lower() in ("1", "true", "yes", "on"))
@@ -399,11 +520,13 @@ def main(argv=None, *, fetcher_factory=browser_session, dian_factory=DianDianPro
         elif verb == "sync":
             _sync(config, result, fetcher_factory, max_pages=args.max_pages)
         elif verb == "dispatch":
-            _dispatch(args, config, result, fetcher_factory, dian_factory, summary_provider)
+            _dispatch(args, config, result, fetcher_factory, dian_factory, direct_image_factory, direct_video_factory, summary_provider)
         elif verb == "run":
-            _daily(args, config, result, fetcher_factory, dian_factory, summary_provider)
+            _daily(args, config, result, fetcher_factory, dian_factory, direct_image_factory, direct_video_factory, summary_provider)
         elif verb == "repair":
-            _repair(args, config, result, fetcher_factory, dian_factory, summary_provider)
+            _repair(args, config, result, fetcher_factory, dian_factory, direct_image_factory, direct_video_factory, summary_provider)
+        elif verb == "queue":
+            _queue(args, config, result, summary_provider)
         elif verb == "report":
             with database(config.paths.db, readonly=True) as conn:
                 result["metrics"] = summarize(

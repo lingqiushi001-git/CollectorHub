@@ -14,12 +14,26 @@ class ExtractResult:
     evidence: str = ""
     permanent: bool = False
     sent: Optional[bool] = None
+    staging_dir: str = ""
+    image_paths: tuple[str, ...] = ()
+    video_path: str = ""
+    requires_vlm: bool = False
 
 
 @dataclass(frozen=True)
 class SummaryResult:
     status: Literal["ok", "needs_review", "disabled"]
     text: str = ""
+    model: str = ""
+    reason: str = ""
+    sent: bool = False
+
+
+@dataclass(frozen=True)
+class MultimodalResult:
+    status: Literal["ok", "needs_review", "disabled"]
+    raw_text: str = ""
+    summary: str = ""
     model: str = ""
     reason: str = ""
     sent: bool = False

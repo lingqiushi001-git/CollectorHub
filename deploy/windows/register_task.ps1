@@ -16,6 +16,15 @@ param(
     [string]$TaskName = "collector-hub-win-cn",
 
     [Parameter(Mandatory = $false)]
+    [string]$FallbackTime = "11:30",
+
+    [Parameter(Mandatory = $false)]
+    [string]$FallbackTaskName = "collector-hub-win-cn-xhs-fallback",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipFallback,
+
+    [Parameter(Mandatory = $false)]
     [string]$PythonExe = "python"
 )
 
@@ -29,6 +38,10 @@ if (-not (Test-Path $RunnerScript)) {
 
 if ($SyncTime -notmatch '^(?:[01]\d|2[0-3]):[0-5]\d$') {
     throw "SyncTime 格式非法（必须为 HH:mm，24 小时制）：$SyncTime"
+}
+
+if (-not $SkipFallback -and ($FallbackTime -notmatch '^(?:[01]\d|2[0-3]):[0-5]\d$')) {
+    throw "FallbackTime 格式非法（必须为 HH:mm，24 小时制）：$FallbackTime"
 }
 
 if ($DeliverableRoot) {
@@ -160,5 +173,31 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 Write-Host "已注册 Windows 任务 '$TaskName'：每日 $SyncTime 通过 run_win_cn.ps1 执行 win-cn（未修改全局 PYTHONPATH，已开启 StartWhenAvailable 开机补跑）。"
+
+if (-not $SkipFallback) {
+    $FallbackArgParts = @(
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-File", "`"$RunnerScript`"",
+        "-PythonExe", "`"$ResolvedPy`"",
+        "-Action", "xhs-fallback",
+        "-StaleMinutes", "60"
+    )
+    if ($DeliverableRoot) {
+        $FallbackArgParts += @("-DeliverableRoot", "`"$DeliverableRoot`"")
+    }
+    $FallbackArguments = $FallbackArgParts -join " "
+    $FallbackAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $FallbackArguments -WorkingDirectory $RepoRoot
+    $FallbackTrigger = New-ScheduledTaskTrigger -Daily -At $FallbackTime
+    Register-ScheduledTask `
+        -TaskName $FallbackTaskName `
+        -Action $FallbackAction `
+        -Trigger $FallbackTrigger `
+        -Settings $Settings `
+        -Principal $Principal `
+        -Force | Out-Null
+    Write-Host "已注册 Windows 兜底任务 '$FallbackTaskName'：每日 $FallbackTime 检查超时未消费的小红书队列并触发 API 兜底（队列为空时 0 费用退出）。"
+}
+
 Write-Host "Python：$ResolvedPy"
 Write-Host "仓库根目录：$RepoRoot"

@@ -14,9 +14,9 @@ browser:
   executable: null
   headless: false
 capabilities:
-  video_transcript: dd
-  image_extract: dd
-  summary: openai_compat
+  video_transcript: direct_vlm  # direct_vlm（去点点直抓视频）| dd | local_asr | disabled
+  image_extract: direct_vlm     # direct_vlm（去点点直抓图文）| dd | disabled
+  summary: queue                # queue（WorkBuddy 优先 + API 兜底）| openai_compat | disabled
 dispatch:
   daily_call_cap: 36
   batch_max_notes: 12
@@ -29,6 +29,9 @@ llm:
   base_url: ${XHS_LLM_BASE_URL}
   model: ${XHS_LLM_MODEL}
   api_key_env: XHS_LLM_API_KEY
+  video_base_url: ${XHS_LLM_VIDEO_BASE_URL}
+  video_model: ${XHS_LLM_VIDEO_MODEL}
+  video_api_key_env: XHS_LLM_VIDEO_API_KEY
 sync:
   default_mode: incremental
   safety_min_ratio: 0.95

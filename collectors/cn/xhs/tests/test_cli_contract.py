@@ -382,7 +382,7 @@ class CLITest(unittest.TestCase):
         result, _ = self.invoke("init", "--json")
         self.assertEqual(result["exit_code"], 0)
         with db.database(path, readonly=True) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], len(db.MIGRATIONS))
             self.assertEqual(tuple(conn.execute("SELECT * FROM collect_state").fetchone()), (*values, "", "", 0))
             self.assertEqual(db.notes(conn, "default")[0]["document_path"], "videos/legacy.md")
             self.assertEqual(conn.execute("SELECT ledger_md FROM publish_state").fetchone()[0], "fixture-hash")

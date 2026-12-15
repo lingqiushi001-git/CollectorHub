@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -87,6 +88,23 @@ MIGRATIONS = (
             PRIMARY KEY(profile, channel, note_id),
             FOREIGN KEY(profile, note_id) REFERENCES collect_state(profile, note_id)
         ) WITHOUT ROWID""",
+    ),
+    (
+        """CREATE TABLE summary_queue (
+            profile TEXT NOT NULL, note_id TEXT NOT NULL,
+            note_type TEXT NOT NULL CHECK(note_type IN ('video', 'image')),
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending', 'processing', 'done', 'failed')),
+            raw_text TEXT NOT NULL DEFAULT '', raw_source TEXT NOT NULL DEFAULT '',
+            staging_dir TEXT NOT NULL DEFAULT '', image_paths TEXT NOT NULL DEFAULT '[]',
+            enqueued_at TEXT NOT NULL, updated_at TEXT NOT NULL, claimed_at TEXT,
+            last_error TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(profile, note_id),
+            FOREIGN KEY(profile, note_id) REFERENCES collect_state(profile, note_id)
+        ) WITHOUT ROWID""",
+    ),
+    (
+        "ALTER TABLE summary_queue ADD COLUMN video_path TEXT NOT NULL DEFAULT ''",
     ),
 )
 
@@ -381,3 +399,97 @@ def record_dispatch_run(conn, profile, run_id, kind, state, metrics):
         (profile, run_id, kind, state, metrics["processed"], metrics["succeeded"],
          metrics["failed"], metrics["calls_used"], utc_now()),
     )
+
+
+def enqueue_summary_task(conn, profile, note_id, note_type, *, raw_text="", raw_source="",
+                         staging_dir="", image_paths=(), video_path="", now=None):
+    timestamp = utc_now() if now is None else now
+    serialized = json.dumps(list(image_paths), ensure_ascii=False)
+    conn.execute(
+        """INSERT INTO summary_queue
+        (profile, note_id, note_type, status, raw_text, raw_source, staging_dir, image_paths,
+         video_path, enqueued_at, updated_at, claimed_at, last_error, attempts)
+        VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, NULL, '', 0)
+        ON CONFLICT(profile, note_id) DO UPDATE SET
+            note_type = excluded.note_type,
+            status = 'pending',
+            raw_text = excluded.raw_text,
+            raw_source = excluded.raw_source,
+            staging_dir = excluded.staging_dir,
+            image_paths = excluded.image_paths,
+            video_path = excluded.video_path,
+            enqueued_at = excluded.enqueued_at,
+            updated_at = excluded.updated_at,
+            claimed_at = NULL,
+            last_error = ''""",
+        (profile, note_id, note_type, raw_text, raw_source, staging_dir, serialized,
+         video_path or "", timestamp, timestamp),
+    )
+
+
+def summary_queue_item(conn, profile, note_id):
+    return conn.execute(
+        """SELECT q.*, c.title, c.author, c.collected_at, c.xsec_token,
+        s.document_path, s.quality_status, p.draft_md
+        FROM summary_queue q
+        JOIN collect_state c USING (profile, note_id)
+        JOIN content_state s USING (profile, note_id)
+        JOIN publish_state p USING (profile, note_id)
+        WHERE q.profile = ? AND q.note_id = ?""",
+        (profile, note_id),
+    ).fetchone()
+
+
+def list_summary_queue(conn, profile, *, statuses=("pending",), limit=None, stale_before=None):
+    placeholders = ",".join("?" for _ in statuses)
+    params = [profile, *statuses]
+    clauses = ["q.profile = ?", f"q.status IN ({placeholders})"]
+    if stale_before is not None:
+        clauses.append("q.enqueued_at <= ?")
+        params.append(stale_before)
+    sql = (
+        """SELECT q.*, c.title, c.author, c.collected_at, c.xsec_token,
+        s.document_path, s.quality_status, p.draft_md
+        FROM summary_queue q
+        JOIN collect_state c USING (profile, note_id)
+        JOIN content_state s USING (profile, note_id)
+        JOIN publish_state p USING (profile, note_id)
+        WHERE """ + " AND ".join(clauses)
+        + " ORDER BY c.sort_order ASC, q.enqueued_at ASC, q.note_id ASC"
+    )
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
+    return conn.execute(sql, params).fetchall()
+
+
+def mark_summary_queue_done(conn, profile, note_id, *, now=None):
+    timestamp = utc_now() if now is None else now
+    conn.execute(
+        """UPDATE summary_queue
+        SET status = 'done', raw_text = '', staging_dir = '', image_paths = '[]',
+            video_path = '', last_error = '', updated_at = ?
+        WHERE profile = ? AND note_id = ?""",
+        (timestamp, profile, note_id),
+    )
+
+
+def mark_summary_queue_failed(conn, profile, note_id, reason, *, now=None):
+    timestamp = utc_now() if now is None else now
+    conn.execute(
+        """UPDATE summary_queue
+        SET status = 'failed', last_error = ?, attempts = attempts + 1, updated_at = ?
+        WHERE profile = ? AND note_id = ?""",
+        (reason, timestamp, profile, note_id),
+    )
+
+
+def summary_queue_counts(conn, profile):
+    rows = conn.execute(
+        "SELECT status, COUNT(*) FROM summary_queue WHERE profile = ? GROUP BY status",
+        (profile,),
+    ).fetchall()
+    counts = {"pending": 0, "processing": 0, "failed": 0, "done": 0}
+    for status, total in rows:
+        counts[status] = total
+    return counts

@@ -13,6 +13,9 @@ param(
     [string]$Action = "sync",
 
     [Parameter(Mandatory = $false)]
+    [int]$StaleMinutes = 60,
+
+    [Parameter(Mandatory = $false)]
     [int]$RetentionDays = 30
 )
 
@@ -40,20 +43,38 @@ if ($RetentionDays -gt 0) {
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
-$CmdArgs = @("-B", "-m", "hub", "--node", "win-cn")
-if ($DeliverableRoot) {
-    $CmdArgs += @("--deliverable-root", $DeliverableRoot)
+$RunExe = $PythonExe
+$RunDir = $RepoRoot
+if ($Action -eq "xhs-fallback") {
+    $XhsRoot = Join-Path $RepoRoot "collectors\cn\xhs"
+    $XhsSrc = Join-Path $XhsRoot "src"
+    $XhsVenvPy = Join-Path $XhsRoot ".venv\Scripts\python.exe"
+    if (Test-Path -LiteralPath $XhsVenvPy -PathType Leaf) {
+        $RunExe = $XhsVenvPy
+    }
+    $RunDir = $XhsRoot
+    $env:PYTHONPATH = if ($env:PYTHONPATH) { "$XhsSrc;$($env:PYTHONPATH)" } else { $XhsSrc }
+    $env:XHS_HOME = Join-Path $LocalApp "collector-hub\profiles\xhs"
+    if ($DeliverableRoot) {
+        $env:XHS_OUTPUT_DIR = Join-Path $DeliverableRoot "01-采集产物\小红书"
+    }
+    $CmdArgs = @("-B", "-m", "xhs_collector", "--json", "queue", "fallback-api", "--stale-minutes", "$StaleMinutes")
+} else {
+    $CmdArgs = @("-B", "-m", "hub", "--node", "win-cn")
+    if ($DeliverableRoot) {
+        $CmdArgs += @("--deliverable-root", $DeliverableRoot)
+    }
+    $CmdArgs += @("run", "--action", $Action)
 }
-$CmdArgs += @("run", "--action", $Action)
 
 "=== [$(Get-Date -Format 'o')] start: win-cn action=$Action ===" | Out-File -FilePath $LogFile -Append -Encoding utf8
 
 $ExitCode = 1
-Push-Location $RepoRoot
+Push-Location $RunDir
 $PrevEap = $ErrorActionPreference
 try {
     $ErrorActionPreference = "Continue"
-    & $PythonExe @CmdArgs 2>&1 |
+    & $RunExe @CmdArgs 2>&1 |
         ForEach-Object { $_.ToString() } |
         Out-File -FilePath $LogFile -Append -Encoding utf8
     $ExitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }

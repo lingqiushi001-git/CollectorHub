@@ -187,7 +187,7 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(self.invoke("repair", "--what", "transcript")["metrics"]["planned"], 1)
         self.assertEqual(path.read_bytes(), before)
         with db.database(path) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], len(db.MIGRATIONS))
             self.assertEqual(db.notes(conn, "default")[0]["title"], "标题")
             self.assertEqual(db.budget_status(conn, "default", "2026-01-02", 36)["remaining_calls"], 36)
 
