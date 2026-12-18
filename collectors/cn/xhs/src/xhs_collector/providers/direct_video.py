@@ -19,7 +19,7 @@ from ..platform.secrets import redact
 from .base import ExtractResult
 
 _ALLOWED_VIDEO_SUFFIXES = ("xhscdn.com", "xiaohongshu.com", "rednote.com")
-_MAX_VIDEO_BYTES = 120 * 1024 * 1024
+_MAX_VIDEO_BYTES = 60 * 1024 * 1024
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -65,22 +65,30 @@ def _extract_video_script(note_id: str) -> str:
     target_id = json.dumps(note_id)
     return f"""(() => {{
   if (!{allowed}.includes(location.origin)) return null;
+  if (document.readyState === 'loading') return null;
   const noteId = {target_id};
-  const bodyText = (document.body && document.body.innerText || '').slice(0, 4000);
-  const limited = /操作频繁|请求频繁|验证码|安全验证|请先登录|扫码登录|访问受限/.test(bodyText)
-    && !document.querySelector('video, #detail-desc, .note-text');
-  const deleted = /笔记已被删除|该笔记已删除|内容已删除|已失效/.test(bodyText);
-  const unavailable = deleted || /当前笔记暂时无法浏览|笔记不存在|内容不可见|违规/.test(bodyText);
+  if (!location.pathname.includes('/explore/' + noteId)) return null;
 
   let desc = '';
   const urls = [];
+  const streams = [];
   const seen = new Set();
-  const pushUrl = (value) => {{
+  const pushUrl = (value, meta) => {{
     if (typeof value !== 'string') return;
     const trimmed = value.trim();
     if (!trimmed || trimmed.startsWith('blob:') || seen.has(trimmed)) return;
     seen.add(trimmed);
     urls.push(trimmed);
+    if (meta) {{
+      streams.push({{
+        url: trimmed,
+        codec: meta.codec || '',
+        width: Number(meta.width) || 0,
+        height: Number(meta.height) || 0,
+        size: Number(meta.size) || 0,
+        bitrate: Number(meta.bitrate) || 0,
+      }});
+    }}
   }};
 
   const state = window.__INITIAL_STATE__;
@@ -96,16 +104,23 @@ def _extract_video_script(note_id: str) -> str:
         const list = Array.isArray(stream[codec]) ? stream[codec] : [];
         for (const item of list) {{
           if (!item || typeof item !== 'object') continue;
-          pushUrl(item.masterUrl || '');
+          const meta = {{
+            codec,
+            width: item.width || 0,
+            height: item.height || 0,
+            size: item.size || 0,
+            bitrate: item.avgBitrate || item.videoBitrate || 0,
+          }};
+          pushUrl(item.masterUrl || '', meta);
           if (Array.isArray(item.backupUrls)) {{
-            for (const backup of item.backupUrls) pushUrl(backup);
+            for (const backup of item.backupUrls) pushUrl(backup, meta);
           }}
         }}
       }}
     }}
     const consumer = video && video.consumer;
     if (consumer && typeof consumer.originVideoKey === 'string' && consumer.originVideoKey) {{
-      pushUrl('https://sns-video-bd.xhscdn.com/' + consumer.originVideoKey.replace(/^\\/+/, ''));
+      pushUrl('https://sns-video-bd.xhscdn.com/' + consumer.originVideoKey.replace(/^\\/+/, ''), {{codec: 'origin'}});
     }}
   }}
 
@@ -116,15 +131,24 @@ def _extract_video_script(note_id: str) -> str:
   if (!urls.length) {{
     for (const node of document.querySelectorAll('video, video source')) {{
       const src = node.currentSrc || node.getAttribute('src') || '';
-      pushUrl(src);
+      pushUrl(src, {{codec: 'dom'}});
     }}
   }}
+
+  const hasMedia = Boolean(urls.length || document.querySelector('video, #detail-desc, .note-text'));
+  const bodyText = (document.body && document.body.innerText || '').slice(0, 4000);
+  const limited = !hasMedia
+    && /操作频繁|请求频繁|验证码|安全验证|请先登录|扫码登录|访问受限/.test(bodyText);
+  const noEntry = !(noteObj && typeof noteObj === 'object') && !hasMedia;
+  const deleted = noEntry && /笔记已被删除|该笔记已删除|内容已删除|该笔记已失效|笔记已失效/.test(bodyText);
+  const unavailable = deleted || (noEntry && /当前笔记暂时无法浏览|笔记不存在|内容不可见|内容涉嫌违规|该笔记涉嫌违规/.test(bodyText));
 
   const ready = Boolean(urls.length || unavailable || limited);
   return {{
     ready,
     desc,
     urls,
+    streams,
     limited,
     unavailable,
     deleted,
@@ -174,20 +198,66 @@ class DirectVideoProvider:
             raise ValueError("staging directory outside root")
         return resolved
 
-    def _download_video(self, note_id: str, urls: list) -> str:
+    @staticmethod
+    def _rank_video_candidates(urls: list, streams: list, max_video_bytes: int) -> list:
+        if not isinstance(streams, list) or not streams:
+            return list(urls)
+        ranked = []
+        for idx, item in enumerate(streams):
+            if not isinstance(item, dict):
+                continue
+            raw_url = item.get("url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                continue
+            codec = str(item.get("codec") or "").lower()
+            try:
+                width = int(item.get("width") or 0)
+                height = int(item.get("height") or 0)
+                size = int(item.get("size") or 0)
+                bitrate = int(item.get("bitrate") or 0)
+            except (TypeError, ValueError):
+                width = height = size = bitrate = 0
+            short_side = min(width, height) if (width > 0 and height > 0) else max(width, height)
+            if 480 <= short_side <= 720:
+                res_tier = 0
+            elif 360 <= short_side < 480:
+                res_tier = 1
+            elif short_side == 0:
+                res_tier = 2
+            elif short_side > 720:
+                res_tier = 3
+            else:
+                res_tier = 4
+            codec_tier = 0 if codec == "h264" else (1 if codec in ("h265", "av1") else 2)
+            over_cap = 1 if (size > 0 and size > max_video_bytes) else 0
+            size_rank = size if size > 0 else (bitrate if bitrate > 0 else 10 ** 12)
+            ranked.append(((over_cap, res_tier, codec_tier, size_rank, idx), raw_url))
+        if not ranked:
+            return list(urls)
+        ranked.sort(key=lambda pair: pair[0])
+        ordered = [url for _, url in ranked]
+        seen = set(ordered)
+        for raw_url in urls:
+            if isinstance(raw_url, str) and raw_url not in seen:
+                ordered.append(raw_url)
+                seen.add(raw_url)
+        return ordered
+
+    def _download_video(self, note_id: str, urls: list, streams=None) -> tuple:
         candidates = []
         seen = set()
-        for raw in urls:
+        for raw in self._rank_video_candidates(urls, streams or [], self.max_video_bytes):
             normalized = _normalize_media_url(raw)
             if not _allowed_video_url(normalized) or normalized in seen:
                 continue
             seen.add(normalized)
             candidates.append(normalized)
         if not candidates:
-            return ""
+            return "", False
 
         target_dir = self._staging_dir(note_id)
         referer = f"{self.origin}/"
+        saw_oversized = False
         for url in candidates:
             request = Request(url, headers={"User-Agent": _USER_AGENT, "Referer": referer}, method="GET")
             try:
@@ -198,6 +268,13 @@ class DirectVideoProvider:
                         content_type.startswith("video/") or "octet-stream" in content_type
                     ):
                         continue
+                    content_length_raw = headers.get("Content-Length", "") if headers else ""
+                    try:
+                        if content_length_raw and int(content_length_raw) > self.max_video_bytes:
+                            saw_oversized = True
+                            continue
+                    except ValueError:
+                        pass
                     filename = "video.mp4"
                     destination = target_dir / filename
                     fd, tmp_name = tempfile.mkstemp(prefix=".video.", suffix=".tmp", dir=str(target_dir))
@@ -212,6 +289,7 @@ class DirectVideoProvider:
                                 written += len(chunk)
                                 if written > self.max_video_bytes:
                                     oversized = True
+                                    saw_oversized = True
                                     break
                                 stream.write(chunk)
                             stream.flush()
@@ -219,16 +297,21 @@ class DirectVideoProvider:
                             os.unlink(tmp_name)
                             continue
                         os.replace(tmp_name, destination)
-                        return filename
-                    except OSError:
+                        return filename, False
+                    except Exception:
                         try:
                             os.unlink(tmp_name)
                         except OSError:
                             pass
-                        continue
+                        raise
             except (HTTPError, URLError, TimeoutError, socket.timeout, OSError, http.client.HTTPException):
                 continue
-        return ""
+        if target_dir.exists() and not any(target_dir.iterdir()):
+            try:
+                target_dir.rmdir()
+            except OSError:
+                pass
+        return "", saw_oversized
 
     def extract_video(self, note) -> ExtractResult:
         note_id = note["note_id"]
@@ -250,7 +333,7 @@ class DirectVideoProvider:
         except CDPError:
             return ExtractResult("page_transient", reason="cdp_interrupted", sent=False)
 
-        if not isinstance(state, dict):
+        if not isinstance(state, dict) or not state.get("ready"):
             return ExtractResult("page_transient", reason="DIRECT_PAGE_TRANSIENT", sent=True)
         if state.get("limited"):
             return ExtractResult("channel_rate_limited", reason="DIRECT_RATE_LIMITED", sent=True)
@@ -265,12 +348,15 @@ class DirectVideoProvider:
 
         desc = redact(without_private_value(state.get("desc") or "", token)).strip()
         urls = state.get("urls") if isinstance(state.get("urls"), list) else []
+        streams = state.get("streams") if isinstance(state.get("streams"), list) else []
         try:
-            saved_video = self._download_video(note_id, urls)
+            saved_video, saw_oversized = self._download_video(note_id, urls, streams=streams)
         except (ValueError, OSError):
-            saved_video = ""
+            saved_video, saw_oversized = "", False
 
         if not saved_video:
+            if saw_oversized:
+                return ExtractResult("needs_review", reason="VIDEO_TOO_LARGE", empty_like=False, sent=True)
             return ExtractResult("needs_review", reason="DIRECT_VIDEO_EMPTY", empty_like=True, sent=True)
         return ExtractResult(
             "ok",

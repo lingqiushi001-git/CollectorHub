@@ -21,7 +21,7 @@ from .runtime import (
 
 _VALID_RUN_FILE_RE = re.compile(r"^\d{4}-\d{2}\.jsonl$")
 _MAX_FUTURE_SKEW = timedelta(minutes=10)
-_VALID_RUN_ACTIONS = frozenset({"doctor", "auth", "sync", "report", "vpn_gate"})
+_VALID_RUN_ACTIONS = frozenset({"doctor", "auth", "sync", "report", "drain", "vpn_gate"})
 _VALID_RUN_STATUSES = frozenset(
     {
         "ok",
@@ -297,6 +297,18 @@ def _aggregate_all_locked(
                 }
             )
 
+    for sw in catalog_summary.get("shard_warnings") or []:
+        if isinstance(sw, dict):
+            action_items.append(
+                {
+                    "node_id": str(sw.get("node_id") or cfg.node_id),
+                    "platform": str(sw.get("platform") or "catalog"),
+                    "severity": "yellow",
+                    "reason": str(sw.get("message") or sw.get("code") or "分片索引完整性校验警告"),
+                    "error_bundle_rel_path": None,
+                }
+            )
+
     # 2. 10 平台聚合状态
     platforms_summary: Dict[str, Any] = {}
     for spec in cfg.collectors:
@@ -304,16 +316,20 @@ def _aggregate_all_locked(
             r
             for r in all_runs
             if r.get("platform") == spec.id
-            and r.get("action") == "sync"
+            and r.get("action") in ("sync", "drain")
             and not r.get("dry_run")
         ]
         plat_runs.sort(key=_run_timestamp)
-        latest = plat_runs[-1] if plat_runs else None
+        substantive_runs = [
+            r for r in plat_runs if r.get("status") not in ("lock_busy", "skipped")
+        ]
+        latest = substantive_runs[-1] if substantive_runs else (plat_runs[-1] if plat_runs else None)
         today_new = 0
         for r in plat_runs:
             ts = _parse_iso(r.get("started_at"))
             if ts and to_local(ts, cfg.timezone).strftime("%Y-%m-%d") == today_prefix:
-                today_new += int((r.get("metrics") or {}).get("fetched_new", 0) or 0)
+                if r.get("action") == "sync":
+                    today_new += int((r.get("metrics") or {}).get("fetched_new", 0) or 0)
 
         planned = (not spec.enabled) and spec.status == "planned"
         latest_status = latest.get("status") if latest else None
@@ -447,18 +463,25 @@ def _render_daily_report(snapshot: Dict[str, Any], date_str: str, tz_name: str =
 
     lines += [
         "",
-        "## 2. 10 平台采集状态总览",
+        "## 2. 已启用平台采集状态总览",
         "",
         "| 平台 | 节点 | 状态灯 | 最近结果 | 今日新增 | 待办积压 | 死信 | 资产目录数 |",
         "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
     ]
+    planned_count = 0
     for pid, pinfo in snapshot["platforms"].items():
+        if pinfo["health"] == "planned":
+            planned_count += 1
+            continue
         lines.append(
             f"| {pinfo['display_name']} (`{pid}`) | `{pinfo['node_id']}` | "
             f"{_light_icon(pinfo['health'])} `{pinfo['health']}` | "
             f"`{pinfo['last_status'] or '-'}` | {pinfo['today_new']} | "
             f"{pinfo['pending_queue']} | {pinfo['dead_letter']} | {pinfo['catalog_items']} |"
         )
+    if planned_count > 0:
+        lines.append("")
+        lines.append(f"> 注：另有 {planned_count} 个规划中平台尚未启用，已默认折叠。")
 
     lines += [
         "",
@@ -516,9 +539,16 @@ def _render_weekly_report(
         "| 平台 | 近 7 天新增 | 近 7 天异常次数 | 当前资产库总量 |",
         "| :--- | ---: | ---: | ---: |",
     ]
+    weekly_planned = 0
     for pid, pinfo in snapshot["platforms"].items():
+        if pinfo["health"] == "planned":
+            weekly_planned += 1
+            continue
         lines.append(
             f"| {pinfo['display_name']} (`{pid}`) | {weekly_new.get(pid, 0)} | "
             f"{weekly_failures.get(pid, 0)} | {pinfo['catalog_items']} |"
         )
+    if weekly_planned > 0:
+        lines.append("")
+        lines.append(f"> 注：另有 {weekly_planned} 个规划中平台尚未启用，已默认折叠。")
     return "\n".join(lines) + "\n"

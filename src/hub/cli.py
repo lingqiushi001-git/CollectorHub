@@ -36,12 +36,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--platform", action="append", help="仅检查指定平台，可重复传入")
 
     p_run = sub.add_parser("run", help="串行运行本节点管辖的采集器")
-    p_run.add_argument("--action", choices=["sync", "auth", "report"], default="sync")
+    p_run.add_argument("--action", choices=["sync", "auth", "report", "drain"], default="sync")
     p_run.add_argument("--platform", action="append", help="仅运行指定平台，可重复传入")
     p_run.add_argument("--dry-run", action="store_true", help="预演模式，不写交付物与幂等锁")
     p_run.add_argument("--force", action="store_true", help="忽略单日幂等锁强制执行")
     p_run.add_argument("--skip-catalog", action="store_true", help="跳过内容资产分片索引刷新")
     p_run.add_argument("--skip-jitter", action="store_true", help="跳过任务间随机休眠")
+    p_run.add_argument("--stale-minutes", type=int, default=60, help="drain 动作超时期限（分钟）")
 
     p_cat = sub.add_parser("catalog", help="仅重新扫描本节点交付物并刷新内容资产分片索引")
     p_cat.add_argument("--platform", action="append", help="仅扫描指定平台")
@@ -101,6 +102,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             force=args.force,
             skip_catalog=args.skip_catalog,
             skip_jitter=args.skip_jitter,
+            stale_minutes=args.stale_minutes,
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return int(out["exit_code"])

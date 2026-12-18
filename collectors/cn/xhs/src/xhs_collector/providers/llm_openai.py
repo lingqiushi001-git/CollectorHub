@@ -4,6 +4,7 @@ import json
 import re
 import socket
 import ssl
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -32,7 +33,9 @@ _MULTIMODAL_VIDEO_PROMPT = (
 )
 _MAX_RESPONSE = 2 * 1024 * 1024
 _MAX_IMAGE_BYTES = 12 * 1024 * 1024
+_MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_VIDEO_API_BYTES = 60 * 1024 * 1024
+_RETRYABLE_HTTP = {429, 500, 502, 503, 504}
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
 _MIME_BY_EXT = {
     ".jpg": "image/jpeg",
@@ -89,10 +92,24 @@ def _extract_json_object(text: str):
 
 
 class OpenAICompatibleProvider:
-    def __init__(self, config, *, opener=None, timeout=45):
+    def __init__(
+        self,
+        config,
+        *,
+        opener=None,
+        timeout=45,
+        image_timeout=90,
+        video_timeout=240,
+        max_retries=2,
+        sleep_fn=time.sleep,
+    ):
         self.config = config
         self.open = _open if opener is None else opener
         self.timeout = timeout
+        self.image_timeout = image_timeout
+        self.video_timeout = video_timeout
+        self.max_retries = max(0, int(max_retries))
+        self.sleep = sleep_fn
 
     def _prepare_endpoint(self, *, video=False):
         settings = self.config["llm"]
@@ -115,23 +132,38 @@ class OpenAICompatibleProvider:
             endpoint += "/chat/completions"
         return endpoint, model, key, None
 
-    def _post(self, endpoint, key, body):
+    def _post(self, endpoint, key, body, *, timeout=None):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        try:
-            request = Request(endpoint, data, headers={
-                "Content-Type": "application/json", "Authorization": f"Bearer {key}",
-            }, method="POST")
-            with self.open(request, timeout=self.timeout) as response:
-                payload = response.read(_MAX_RESPONSE + 1)
-        except HTTPError as error:
-            error.close()
-            return None, "LLM_HTTP_ERROR"
-        except (TimeoutError, socket.timeout):
-            return None, "LLM_TIMEOUT"
-        except URLError as error:
-            reason = "LLM_TIMEOUT" if isinstance(error.reason, TimeoutError) else "LLM_HTTP_ERROR"
-            return None, reason
-        except (OSError, http.client.HTTPException, ValueError):
+        req_timeout = self.timeout if timeout is None else timeout
+        payload = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                request = Request(endpoint, data, headers={
+                    "Content-Type": "application/json", "Authorization": f"Bearer {key}",
+                }, method="POST")
+                with self.open(request, timeout=req_timeout) as response:
+                    payload = response.read(_MAX_RESPONSE + 1)
+                break
+            except HTTPError as error:
+                status_code = getattr(error, "code", None)
+                error.close()
+                if status_code in _RETRYABLE_HTTP and attempt < self.max_retries:
+                    self.sleep(min(2 ** attempt, 8))
+                    continue
+                return None, "LLM_HTTP_ERROR"
+            except (TimeoutError, socket.timeout):
+                return None, "LLM_TIMEOUT"
+            except URLError as error:
+                reason = (
+                    "LLM_TIMEOUT"
+                    if isinstance(error.reason, (TimeoutError, socket.timeout))
+                    else "LLM_HTTP_ERROR"
+                )
+                return None, reason
+            except (OSError, http.client.HTTPException, ValueError):
+                return None, "LLM_HTTP_ERROR"
+
+        if payload is None:
             return None, "LLM_HTTP_ERROR"
 
         try:
@@ -181,9 +213,18 @@ class OpenAICompatibleProvider:
         content = [{"type": "text", "text": "\n".join(header_lines)}]
 
         encoded_images = 0
+        total_image_bytes = 0
         for item in image_paths:
             path = Path(item)
             if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                file_size = path.stat().st_size
+            except OSError:
+                continue
+            if file_size <= 0 or file_size > _MAX_IMAGE_BYTES:
+                continue
+            if total_image_bytes + file_size > _MAX_TOTAL_IMAGE_BYTES:
                 continue
             try:
                 raw_bytes = path.read_bytes()
@@ -197,6 +238,7 @@ class OpenAICompatibleProvider:
                 "type": "image_url",
                 "image_url": {"url": f"data:{mime};base64,{b64}"},
             })
+            total_image_bytes += len(raw_bytes)
             encoded_images += 1
 
         if encoded_images == 0 and not safe_raw.strip():
@@ -208,7 +250,7 @@ class OpenAICompatibleProvider:
                 {"role": "system", "content": _MULTIMODAL_PROMPT},
                 {"role": "user", "content": content},
             ],
-        })
+        }, timeout=self.image_timeout)
         if post_error:
             return MultimodalResult("needs_review", reason=post_error, sent=True)
 
@@ -239,10 +281,20 @@ class OpenAICompatibleProvider:
         if path is None or not path.is_file() or path.is_symlink():
             return MultimodalResult("needs_review", reason="MULTIMODAL_INPUT_EMPTY", sent=False)
         try:
+            file_size = path.stat().st_size
+        except OSError:
+            return MultimodalResult("needs_review", reason="MULTIMODAL_INPUT_EMPTY", sent=False)
+        if file_size == 0:
+            return MultimodalResult("needs_review", reason="MULTIMODAL_INPUT_EMPTY", sent=False)
+        if file_size > _MAX_VIDEO_API_BYTES:
+            return MultimodalResult("needs_review", reason="VIDEO_TOO_LARGE", sent=False)
+        try:
             raw_bytes = path.read_bytes()
         except OSError:
             return MultimodalResult("needs_review", reason="MULTIMODAL_INPUT_EMPTY", sent=False)
-        if not raw_bytes or len(raw_bytes) > _MAX_VIDEO_API_BYTES:
+        if not raw_bytes:
+            return MultimodalResult("needs_review", reason="MULTIMODAL_INPUT_EMPTY", sent=False)
+        if len(raw_bytes) > _MAX_VIDEO_API_BYTES:
             return MultimodalResult("needs_review", reason="VIDEO_TOO_LARGE", sent=False)
 
         safe_title = secrets.redact(title or "").replace(key, "[已隐去]")
@@ -269,7 +321,7 @@ class OpenAICompatibleProvider:
                 {"role": "system", "content": _MULTIMODAL_VIDEO_PROMPT},
                 {"role": "user", "content": content},
             ],
-        })
+        }, timeout=self.video_timeout)
         if post_error:
             return MultimodalResult("needs_review", reason=post_error, sent=True)
 

@@ -502,3 +502,148 @@ class QueueRelayEndToEndTest(unittest.TestCase):
             self.assertEqual(rec["quality_status"], "done")
             self.assertEqual(rec["summary_source"], "api_fallback")
             self.assertFalse((config.paths.staging / "vid-note-2").exists())
+
+    def test_v031_js_guards_video_ranking_lease_retry_cap_and_oversized_skip(self):
+        from xhs_collector.providers.direct_image import _extract_script
+        from xhs_collector.providers.direct_video import _extract_video_script
+
+        img_js = _extract_script("note123")
+        vid_js = _extract_video_script("note123")
+        self.assertIn("location.pathname.includes('/explore/' + noteId)", img_js)
+        self.assertIn("location.pathname.includes('/explore/' + noteId)", vid_js)
+        self.assertIn("document.readyState === 'loading'", img_js)
+        self.assertNotIn("|已失效/", img_js)
+        self.assertNotIn("|违规/", vid_js)
+
+        # 1. 视频优先选择 h264 480p-720p，超 60MB 返回 needs_review(VIDEO_TOO_LARGE)
+        client = _FakeCDPClient({
+            "ready": True,
+            "desc": "视频简介",
+            "urls": [
+                "https://sns-video-bd.xhscdn.com/1080p.mp4",
+                "https://sns-video-bd.xhscdn.com/720p.mp4",
+            ],
+            "streams": [
+                {"url": "https://sns-video-bd.xhscdn.com/1080p.mp4", "codec": "h264", "width": 1080, "height": 1920, "size": 25000000},
+                {"url": "https://sns-video-bd.xhscdn.com/720p.mp4", "codec": "h264", "width": 720, "height": 1280, "size": 9000000},
+            ],
+            "limited": False,
+            "unavailable": False,
+            "deleted": False,
+        })
+        requested = []
+
+        def pick_720p(req, *, timeout):
+            requested.append(req.full_url)
+            return _FakeHTTPResponse(b"\x00\x00\x00\x18ftypmp42" + b"A" * 64, "video/mp4")
+
+        vid_prov = DirectVideoProvider(
+            DEFAULTS, client, staging_root=self.config.paths.staging, opener=pick_720p, sleep_fn=lambda _: None,
+        )
+        ok_vid = vid_prov.extract_video({"note_id": "vid720p", "xsec_token": ""})
+        self.assertEqual(ok_vid.status, "ok")
+        self.assertEqual(requested, ["https://sns-video-bd.xhscdn.com/720p.mp4"])
+
+        oversized_prov = DirectVideoProvider(
+            DEFAULTS,
+            _FakeCDPClient({
+                "ready": True,
+                "desc": "大视频",
+                "urls": ["https://sns-video-bd.xhscdn.com/huge.mp4"],
+                "limited": False,
+                "unavailable": False,
+                "deleted": False,
+            }),
+            staging_root=self.config.paths.staging,
+            opener=lambda req, *, timeout: _FakeHTTPResponse(b"X" * 128, "video/mp4"),
+            sleep_fn=lambda _: None,
+            max_video_bytes=64,
+        )
+        too_big = oversized_prov.extract_video({"note_id": "vidhuge", "xsec_token": ""})
+        self.assertEqual((too_big.status, too_big.reason), ("needs_review", "VIDEO_TOO_LARGE"))
+        self.assertFalse((self.config.paths.staging / "vidhuge").exists())
+
+        # 2. OpenAI 多模态前置体积校验与 0 字节报错
+        empty_vid = Path(self.temp.name) / "empty.mp4"
+        empty_vid.write_bytes(b"")
+        llm_cfg = deepcopy(DEFAULTS)
+        llm_cfg["capabilities"]["summary"] = "openai_compat"
+        llm_cfg["llm"].update(base_url="https://api.example.invalid/v1", model="GLM-5.3-Flash")
+        with patch("xhs_collector.platform.secrets.get_secret", return_value="k" * 20):
+            empty_res = OpenAICompatibleProvider(llm_cfg).extract_and_summarize_video("简介", empty_vid)
+        self.assertEqual(empty_res.reason, "MULTIMODAL_INPUT_EMPTY")
+
+        # 3. 队列租约、已完成跳过、缺失媒体禁止降级与 3 次失败封顶
+        base_time = datetime(2026, 12, 18, 1, 30, tzinfo=timezone.utc)
+        with db.database(self.config.paths.db) as conn:
+            with conn:
+                db.merge_notes(
+                    conn, "default",
+                    [{
+                        "note_id": "img-lease-1", "note_type": "image", "title": "租约测试",
+                        "collected_at": "2026-12-18", "author": "作者", "xsec_token": "t",
+                    }],
+                    "incremental", "2026-12-18T01:30:00+00:00",
+                )
+                sdir = self.config.paths.staging / "img-lease-1"
+                sdir.mkdir(parents=True, exist_ok=True)
+                (sdir / "01.png").write_bytes(_PNG_BYTES)
+                db.enqueue_summary_task(
+                    conn, "default", "img-lease-1", "image",
+                    raw_text="简介", raw_source="direct_vlm",
+                    staging_dir="img-lease-1", image_paths=["01.png"],
+                    now=base_time.isoformat(timespec="seconds"),
+                )
+            qs = QueueService(self.config, conn, now_fn=lambda: base_time)
+            claimed = qs.export_tasks(claim=True)
+            self.assertEqual(claimed["count"], 1)
+            self.assertEqual(claimed["tasks"][0]["status"], "processing")
+
+            # 未过租约期，fallback_api 不抢跑
+            fb_m1 = {}
+            QueueService(
+                self.config, conn, summary_provider=Mock(),
+                now_fn=lambda: base_time + timedelta(minutes=10),
+            ).fallback_api(fb_m1, stale_minutes=60)
+            self.assertEqual(fb_m1["processed"], 0)
+
+            # apply 完成后，重复提交坏数据不得把 done 回退为 failed
+            qs.apply_results(
+                [{
+                    "note_id": "img-lease-1",
+                    "raw_text": "这是一篇关于财务对账流程图的完整原文提炼，包含对账核销、差异排查与自动入账三个完整环节。",
+                    "summary": "财务自动对账需建立核销与差异排查闭环。\n- 要点一：明确核销规则\n- 要点二：异常自动入工单",
+                }],
+                {},
+            )
+            dup_m = {}
+            qs.apply_results([{"note_id": "img-lease-1", "summary": ""}], dup_m)
+            self.assertEqual(dup_m["skipped"], 1)
+            self.assertEqual(db.summary_queue_item(conn, "default", "img-lease-1")["status"], "done")
+
+            # 缺失暂存图片时，fallback_api 报 STAGING_MEDIA_MISSING 且失败 3 次后退出自动重试
+            with conn:
+                db.merge_notes(
+                    conn, "default",
+                    [{
+                        "note_id": "img-miss-1", "note_type": "image", "title": "缺图测试",
+                        "collected_at": "2026-12-18", "author": "作者", "xsec_token": "t",
+                    }],
+                    "incremental", "2026-12-18T01:30:00+00:00",
+                )
+                db.enqueue_summary_task(
+                    conn, "default", "img-miss-1", "image",
+                    raw_text="仅简介", raw_source="direct_vlm",
+                    staging_dir="img-miss-1", image_paths=["01.png"],
+                    now=base_time.isoformat(timespec="seconds"),
+                )
+            for step in range(3):
+                m_miss = {}
+                with self.assertRaises(Exception):
+                    QueueService(
+                        self.config, conn, summary_provider=Mock(),
+                        now_fn=lambda: base_time + timedelta(minutes=90 + step),
+                    ).fallback_api(m_miss, stale_minutes=60, include_failed=True, max_attempts=3)
+                self.assertEqual(m_miss["reasons"]["STAGING_MEDIA_MISSING"], 1)
+            self.assertEqual(db.content_record(conn, "default", "img-miss-1")["quality_status"], "needs_review")
+            self.assertEqual(QueueService(self.config, conn).export_tasks(include_failed=True)["count"], 0)

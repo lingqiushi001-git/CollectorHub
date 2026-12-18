@@ -134,7 +134,13 @@ def _cmd_check(cfg: SyncConfig, secret: Optional[str]) -> CommandResult:
     try:
         favlists = client.list_favlists()
     except OpenAPIError as exc:
-        return 3, {"ok": False, "error": str(exc)}
+        return 3, {
+            "ok": False,
+            "error": str(exc),
+            "error_category": getattr(exc, "category", "provider"),
+            "http_status": getattr(exc, "http_status", None),
+            "api_code": getattr(exc, "api_code", None),
+        }
 
     simple_fls = [
         {
@@ -222,6 +228,9 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
             except OpenAPIError as exc:
                 return 3, {
                     "ok": False, "stage": "discover", "error": str(exc),
+                    "error_category": getattr(exc, "category", "provider"),
+                    "http_status": getattr(exc, "http_status", None),
+                    "api_code": getattr(exc, "api_code", None),
                     "retried_failed": retried_failed, "retry_applied": retry_applied,
                 }
 
@@ -608,7 +617,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pass
     if cfg is not None and args.command not in ("init", "status"):
         _append_run_log(cfg, args.command, rc, payload, secret)
-    if command_raised and secret:
+    if secret:
         payload = _redact_secret(payload, secret)
     _emit(payload, args.json)
     return rc

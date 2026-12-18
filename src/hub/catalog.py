@@ -108,14 +108,23 @@ def _extract_local_media(
 ) -> List[str]:
     media_paths: List[str] = []
     seen = set()
+    root_resolved = deliverable_root.resolve()
     for raw_target in _MD_LINK_RE.findall(body):
-        target = raw_target.strip().strip('"').strip("'")
+        raw = raw_target.strip()
+        if raw.startswith("<") and ">" in raw:
+            target = raw[1:raw.index(">")].strip()
+        else:
+            target = raw.split()[0] if raw else ""
+            if len(target) >= 2 and target[0] == target[-1] and target[0] in ('"', "'"):
+                target = target[1:-1]
         if not target or target.startswith(("http://", "https://", "data:")):
             continue
-        candidate = (md_path.parent / target).resolve()
         try:
-            rel = candidate.relative_to(deliverable_root.resolve()).as_posix()
-        except ValueError:
+            candidate = (md_path.parent / target).resolve()
+            rel = candidate.relative_to(root_resolved).as_posix()
+        except (OSError, ValueError):
+            continue
+        if not candidate.is_file():
             continue
         if rel not in seen:
             seen.add(rel)
@@ -345,39 +354,14 @@ def merge_unified_catalog(cfg: HubConfig) -> Dict[str, Any]:
     shards_root = cfg.catalog_root / "shards"
     unified_path = cfg.catalog_root / "unified_catalog.jsonl"
 
-    by_uid: Dict[str, Dict[str, Any]] = {}
-    corrupt_lines = 0
-    shards_read = 0
-    if shards_root.is_dir():
-        for shard_file in sorted(shards_root.rglob("*.jsonl")):
-            if not _VALID_SHARD_RE.match(shard_file.name):
-                continue
-            shards_read += 1
-            for line in shard_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    item = json.loads(stripped)
-                except json.JSONDecodeError:
-                    corrupt_lines += 1
-                    continue
-                if not isinstance(item, dict):
-                    corrupt_lines += 1
-                    continue
-                uid = str(item.get("uid") or "")
-                if uid:
-                    prev = by_uid.get(uid)
-                    if prev is None or _parse_collected_ts(item.get("collected_at")) >= _parse_collected_ts(
-                        prev.get("collected_at")
-                    ):
-                        by_uid[uid] = item
-
-    preserved_existing = False
-    if not by_uid and unified_path.is_file() and unified_path.stat().st_size > 0:
-        preserved_existing = True
-        ordered: List[Dict[str, Any]] = []
-        for line in unified_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    existing_by_platform: Dict[str, List[Dict[str, Any]]] = {}
+    existing_all: List[Dict[str, Any]] = []
+    if unified_path.is_file() and unified_path.stat().st_size > 0:
+        try:
+            existing_text = unified_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            existing_text = ""
+        for line in existing_text.splitlines():
             stripped = line.strip()
             if not stripped:
                 continue
@@ -386,7 +370,161 @@ def merge_unified_catalog(cfg: HubConfig) -> Dict[str, Any]:
             except json.JSONDecodeError:
                 continue
             if isinstance(item, dict):
-                ordered.append(item)
+                existing_all.append(item)
+                plat_key = str(item.get("platform") or "")
+                if plat_key:
+                    existing_by_platform.setdefault(plat_key, []).append(item)
+
+    by_uid: Dict[str, Dict[str, Any]] = {}
+    corrupt_lines = 0
+    shards_read = 0
+    shard_warnings: List[Dict[str, Any]] = []
+    known_platforms = {spec.id: spec.node for spec in cfg.collectors}
+
+    def _add_item(item: Dict[str, Any]) -> None:
+        uid = str(item.get("uid") or "")
+        if not uid:
+            return
+        prev = by_uid.get(uid)
+        if prev is None or _parse_collected_ts(item.get("collected_at")) >= _parse_collected_ts(
+            prev.get("collected_at")
+        ):
+            by_uid[uid] = item
+
+    def _restore_platform(plat_id: str) -> None:
+        for item in existing_by_platform.get(plat_id, ()):
+            _add_item(item)
+
+    if shards_root.is_dir():
+        for node_id in sorted(cfg.nodes_meta.keys()):
+            node_dir = shards_root / node_id
+            if not node_dir.is_dir() or _is_link_or_junction(node_dir):
+                continue
+            for shard_file in sorted(node_dir.iterdir()):
+                if not shard_file.is_file() or not _VALID_SHARD_RE.match(shard_file.name):
+                    continue
+                plat_id = shard_file.stem
+                if plat_id in known_platforms and known_platforms[plat_id] != node_id:
+                    continue
+                shards_read += 1
+                try:
+                    raw_bytes = shard_file.read_bytes()
+                except OSError as exc:
+                    shard_warnings.append(
+                        {
+                            "node_id": node_id,
+                            "platform": plat_id,
+                            "code": "shard_read_error",
+                            "message": f"读取 {plat_id} 内容分片失败 ({exc})，已沿用上次目录快照",
+                        }
+                    )
+                    _restore_platform(plat_id)
+                    continue
+
+                text = raw_bytes.decode("utf-8", errors="replace")
+                parsed_items: List[Dict[str, Any]] = []
+                shard_corrupt = 0
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        item = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        shard_corrupt += 1
+                        continue
+                    if not isinstance(item, dict):
+                        shard_corrupt += 1
+                        continue
+                    parsed_items.append(item)
+                corrupt_lines += shard_corrupt
+
+                manifest_path = shard_file.with_suffix(".manifest.json")
+                manifest_fallback = False
+                if manifest_path.is_file():
+                    try:
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        shard_warnings.append(
+                            {
+                                "node_id": node_id,
+                                "platform": plat_id,
+                                "code": "shard_manifest_invalid",
+                                "message": f"{plat_id} 分片清单解析失败 ({exc})，已沿用上次目录快照",
+                            }
+                        )
+                        manifest_fallback = True
+                    else:
+                        if not isinstance(manifest, dict) or manifest.get("complete") is not True:
+                            shard_warnings.append(
+                                {
+                                    "node_id": node_id,
+                                    "platform": plat_id,
+                                    "code": "shard_incomplete",
+                                    "message": f"{plat_id} 分片清单未标记完成，已沿用上次目录快照",
+                                }
+                            )
+                            manifest_fallback = True
+                        else:
+                            expected_sha = str(manifest.get("sha256") or "")
+                            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                            try:
+                                expected_count = int(manifest.get("item_count", -1))
+                            except (TypeError, ValueError):
+                                expected_count = -1
+                            if (expected_sha and actual_sha != expected_sha) or (
+                                expected_count >= 0 and len(parsed_items) != expected_count
+                            ):
+                                if existing_by_platform.get(plat_id) and len(parsed_items) < max(1, expected_count):
+                                    shard_warnings.append(
+                                        {
+                                            "node_id": node_id,
+                                            "platform": plat_id,
+                                            "code": "shard_manifest_mismatch",
+                                            "message": f"{plat_id} 分片哈希或条数与清单不一致（疑 OneDrive 半同步），已保留历史索引",
+                                        }
+                                    )
+                                    manifest_fallback = True
+                                elif expected_sha and actual_sha != expected_sha:
+                                    shard_warnings.append(
+                                        {
+                                            "node_id": node_id,
+                                            "platform": plat_id,
+                                            "code": "shard_manifest_mismatch",
+                                            "message": f"{plat_id} 分片校验与清单存在偏差（含 {shard_corrupt} 条坏行）",
+                                        }
+                                    )
+
+                if manifest_fallback:
+                    _restore_platform(plat_id)
+                    continue
+
+                if not parsed_items and existing_by_platform.get(plat_id):
+                    attested_empty = (
+                        manifest_path.is_file()
+                        and isinstance(manifest, dict)
+                        and manifest.get("complete") is True
+                        and manifest.get("item_count") == 0
+                    )
+                    if not attested_empty:
+                        shard_warnings.append(
+                            {
+                                "node_id": node_id,
+                                "platform": plat_id,
+                                "code": "shard_unexpected_empty",
+                                "message": f"{plat_id} 分片为空且无完成清单确认，已保留历史索引",
+                            }
+                        )
+                        _restore_platform(plat_id)
+                        continue
+
+                for item in parsed_items:
+                    _add_item(item)
+
+    preserved_existing = False
+    if not by_uid and existing_all:
+        preserved_existing = True
+        ordered = existing_all
     else:
         ordered = sorted(
             by_uid.values(),
@@ -420,5 +558,6 @@ def merge_unified_catalog(cfg: HubConfig) -> Dict[str, Any]:
         "preserved_existing": preserved_existing,
         "corrupt_lines": corrupt_lines,
         "shards_read": shards_read,
+        "shard_warnings": shard_warnings,
         "unified_rel_path": unified_path.relative_to(cfg.deliverable_root).as_posix(),
     }

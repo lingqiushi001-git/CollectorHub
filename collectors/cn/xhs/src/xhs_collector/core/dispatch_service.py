@@ -24,6 +24,7 @@ _EXTRACT_REASONS = {
     "no_welcome", "no_input", "submit_failed", "cdp_interrupted", "DD_EMPTY",
     "DD_RESPONSE_TIMEOUT", "DD_SEND_UNCERTAIN", "DD_RATE_LIMITED", "PROVIDER_NOT_ENABLED_P4",
     "DIRECT_RATE_LIMITED", "DIRECT_IMAGE_EMPTY", "DIRECT_VIDEO_EMPTY", "DIRECT_PAGE_TRANSIENT",
+    "VIDEO_TOO_LARGE",
 }
 _SUMMARY_REASONS = {
     "SUMMARY_DISABLED", "LLM_NOT_CONFIGURED", "LLM_AUTH_MISSING", "LLM_HTTP_ERROR",
@@ -123,7 +124,10 @@ class DispatchService:
         capabilities = self.config.values["capabilities"]
         if capabilities["summary"] == "queue" and kind == "dispatch" and not force:
             queued = db.summary_queue_item(self.conn, self.profile, note["note_id"])
-            if queued is not None and queued["status"] == "pending":
+            if queued is not None and (
+                queued["status"] in ("pending", "processing")
+                or (queued["status"] == "failed" and int(queued["attempts"] or 0) >= 3)
+            ):
                 return None
         path = note["document_path"] or self.output.find_draft(note)
         document, actual_hash = self.output.read_draft_with_digest(path) if path else (None, None)
@@ -338,6 +342,8 @@ class DispatchService:
             reason = result.reason if result.reason in _EXTRACT_REASONS else "DIRECT_VIDEO_EMPTY"
             with self.conn:
                 self._update_failure(work, reason)
+            if reason == "VIDEO_TOO_LARGE":
+                cleanup_staging(self.config.paths.staging, note["note_id"])
             reasons[reason] += 1
             return False
 

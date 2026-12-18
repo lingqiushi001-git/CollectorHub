@@ -24,12 +24,33 @@ DEFAULT_UA = (
     "(KHTML, like Gecko) Chrome/125.0 Safari/537.36"
 )
 
-# 绕过可能失效的本地代理环境变量
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# 绕过可能失效的本地代理环境变量，并禁用跨站重定向防 Authorization 头泄露
+_DIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 class OpenAPIError(Exception):
     """知乎开放平台接口异常。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str = "provider",
+        http_status: Optional[int] = None,
+        api_code: Optional[int] = None,
+    ):
+        super().__init__(message)
+        self.category = category
+        self.http_status = http_status
+        self.api_code = api_code
 
 
 def _read_windows_user_env(env_var: str) -> Optional[str]:
@@ -83,6 +104,7 @@ class ZhihuOpenClient:
             # 使用 -K - 通过 stdin 传入敏感头与 URL，避免泄露到进程参数
             cfg_lines = [
                 f"url = {url_option}",
+                'noproxy = "*"',
                 f"user-agent = {ua_option}",
                 f"header = {auth_option}",
                 "header = " + _curl_config_value(f"X-Request-Timestamp: {ts}"),
@@ -121,8 +143,25 @@ class ZhihuOpenClient:
             if code == "000" or proc.returncode != 0 or code in ("429", "502", "503", "504"):
                 time.sleep(min(2 * (attempt + 1), 10))
                 continue
-            raise OpenAPIError(f"HTTP {code}: {body[:400]}")
-        raise OpenAPIError(f"curl 网络错误（重试耗尽）: {last_err}")
+            if code in ("401", "403"):
+                raise OpenAPIError(
+                    f"HTTP {code}: {body[:400]}",
+                    category="auth",
+                    http_status=int(code),
+                )
+            if code == "429":
+                raise OpenAPIError(
+                    f"HTTP {code}: {body[:400]}",
+                    category="rate_limit",
+                    http_status=429,
+                )
+            http_int = int(code) if code.isdigit() else None
+            raise OpenAPIError(
+                f"HTTP {code}: {body[:400]}",
+                category="provider",
+                http_status=http_int,
+            )
+        raise OpenAPIError(f"curl 网络错误（重试耗尽）: {last_err}", category="provider")
 
     def _urllib_get(self, url: str, timeout: int = 30, retries: int = 3) -> str:
         for attempt in range(retries):
@@ -139,7 +178,17 @@ class ZhihuOpenClient:
                 with exc:
                     if last_attempt or exc.code not in (429, 502, 503, 504):
                         detail = exc.read().decode("utf-8", "replace")[:400]
-                        raise OpenAPIError(f"HTTP {exc.code}: {detail}") from None
+                        if exc.code in (401, 403):
+                            cat = "auth"
+                        elif exc.code == 429:
+                            cat = "rate_limit"
+                        else:
+                            cat = "provider"
+                        raise OpenAPIError(
+                            f"HTTP {exc.code}: {detail}",
+                            category=cat,
+                            http_status=exc.code,
+                        ) from None
             except (urllib.error.URLError, TimeoutError, OSError):
                 if last_attempt:
                     raise
@@ -182,7 +231,17 @@ class ZhihuOpenClient:
                 30002: "配额限制：今日额度已用尽",
                 90001: "知乎内部错误",
             }.get(code, "")
-            raise OpenAPIError(f"Code={code} {msg} {hint}".strip())
+            if code == 20001:
+                cat = "auth"
+            elif code in (30001, 30002):
+                cat = "rate_limit"
+            else:
+                cat = "provider"
+            raise OpenAPIError(
+                f"Code={code} {msg} {hint}".strip(),
+                category=cat,
+                api_code=code if isinstance(code, int) else None,
+            )
 
         data = payload.get("Data", payload.get("data"))
         if not isinstance(data, dict):

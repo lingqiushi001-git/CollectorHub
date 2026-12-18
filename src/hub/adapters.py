@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import CollectorSpec, HubConfig
 from .redact import redact_text
@@ -36,6 +36,15 @@ class InvocationSpec:
 
 
 _VALID_STATUSES = set(EXIT_STATUS_MAP.values()) | {"no_change", "skipped"}
+_STATUS_EXIT_MAP: Dict[str, int] = {v: k for k, v in EXIT_STATUS_MAP.items()}
+
+
+def _reconcile_exit_status(norm_exit: int, status: str) -> Tuple[int, str]:
+    if norm_exit == 0 and status not in ("ok", "no_change", "skipped"):
+        return _STATUS_EXIT_MAP.get(status, 53), status
+    if norm_exit != 0 and status in ("ok", "no_change"):
+        return norm_exit, EXIT_STATUS_MAP.get(norm_exit, "provider_error")
+    return norm_exit, status
 
 
 def _invalid_envelope_result(
@@ -52,9 +61,6 @@ def _invalid_envelope_result(
         message=redact_text(stderr.strip())[:240] or default_msg,
         action_required=f"排查 {spec.display_name} 运行报错包",
     )
-    command: List[str]
-    cwd: Path
-    env: Dict[str, str]
 
 
 @dataclass
@@ -200,6 +206,7 @@ def build_invocation(
     action: str,
     *,
     dry_run: bool = False,
+    stale_minutes: int = 60,
 ) -> InvocationSpec:
     py = detect_python_executable(source_dir, override=spec.python_executable)
     env = _base_env(spec, source_dir)
@@ -235,6 +242,19 @@ def build_invocation(
             cmd += ["auth", "status", "--profile", spec.profile]
         elif action == "report":
             cmd += ["report", "--profile", spec.profile]
+        elif action == "drain":
+            if dry_run:
+                cmd += ["queue", "export", "--profile", spec.profile, "--include-failed"]
+            else:
+                cmd += [
+                    "queue",
+                    "fallback-api",
+                    "--profile",
+                    spec.profile,
+                    "--stale-minutes",
+                    str(max(0, int(stale_minutes))),
+                    "--include-failed",
+                ]
         else:
             if dry_run:
                 cmd += ["doctor", "--profile", spec.profile]
@@ -293,16 +313,21 @@ def normalize_output(
 ) -> NormalizedResult:
     payload = _parse_last_json_object(stdout)
     if spec.adapter == "wechat":
-        return _normalize_wechat(spec, returncode, payload, stderr)
+        return _normalize_wechat(spec, returncode, payload, stderr, action=action)
     if spec.adapter == "xhs":
-        return _normalize_xhs(spec, returncode, payload, stderr)
+        return _normalize_xhs(spec, returncode, payload, stderr, action=action)
     if spec.adapter == "zhihu":
         return _normalize_zhihu(spec, action, returncode, payload, stderr)
     return _normalize_generic(spec, returncode, payload, stderr)
 
 
 def _normalize_wechat(
-    spec: CollectorSpec, returncode: int, payload: Optional[Dict[str, Any]], stderr: str
+    spec: CollectorSpec,
+    returncode: int,
+    payload: Optional[Dict[str, Any]],
+    stderr: str,
+    *,
+    action: str = "sync",
 ) -> NormalizedResult:
     if payload is None:
         return _invalid_envelope_result(spec, returncode, stderr, "wechat-collector 未返回有效 JSON")
@@ -356,17 +381,21 @@ def _normalize_wechat(
         )
 
     norm_exit = returncode if returncode in EXIT_STATUS_MAP else 53
-    if norm_exit != 0 and status in ("ok", "no_change"):
-        status = EXIT_STATUS_MAP.get(norm_exit, "provider_error")
+    norm_exit, status = _reconcile_exit_status(norm_exit, status)
 
     action_required = None
-    if norm_exit == 10 or status == "auth_required":
+    if action == "auth" and norm_exit == 0 and raw_metrics.get("sources_enabled") == 0:
+        norm_exit = 50
+        status = "invalid"
+        action_required = f"请在 {spec.node} 端为 {spec.display_name} 添加至少一个启用的订阅源"
+    elif norm_exit == 10 or status == "auth_required":
         action_required = f"请在 {spec.node} 端检查 {spec.display_name} RSS 源授权状态"
     elif norm_exit != 0:
         action_required = f"请检查 {spec.display_name} 返回码 {returncode} ({payload.get('code')})"
     warnings = payload.get("warnings") or []
     if any(isinstance(w, dict) and w.get("code") == "WINDOW_GAP_SUSPECTED" for w in warnings):
-        action_required = f"{spec.display_name} 检测到 RSS 窗口断档 (WINDOW_GAP_SUSPECTED)，建议核对"
+        gap_hint = f"{spec.display_name} 检测到 RSS 窗口断档 (WINDOW_GAP_SUSPECTED)，建议核对"
+        action_required = f"{action_required}；{gap_hint}" if action_required else gap_hint
 
     return NormalizedResult(
         status=status,
@@ -380,7 +409,12 @@ def _normalize_wechat(
 
 
 def _normalize_xhs(
-    spec: CollectorSpec, returncode: int, payload: Optional[Dict[str, Any]], stderr: str
+    spec: CollectorSpec,
+    returncode: int,
+    payload: Optional[Dict[str, Any]],
+    stderr: str,
+    *,
+    action: str = "sync",
 ) -> NormalizedResult:
     if payload is None:
         return _invalid_envelope_result(spec, returncode, stderr, "xhs-collector 未返回有效 JSON")
@@ -419,9 +453,12 @@ def _normalize_xhs(
         )
         or 0
     )
-    updated = int(
-        disp_m.get("succeeded", disp_m.get("processed", raw_metrics.get("dispatched", 0))) or 0
-    )
+    if action == "drain" and not disp_m:
+        updated = int(raw_metrics.get("succeeded", 0) or 0)
+    else:
+        updated = int(
+            disp_m.get("succeeded", disp_m.get("processed", raw_metrics.get("dispatched", 0))) or 0
+        )
     failed = int(disp_m.get("failed", raw_metrics.get("failed", 0)) or 0)
 
     raw_backlog = raw_metrics.get("pending", raw_metrics.get("backlog", 0))
@@ -465,11 +502,13 @@ def _normalize_xhs(
     if quota_used is None:
         quota_used = disp_m.get("calls_used")
     if quota_used is None:
+        quota_used = raw_metrics.get("api_calls")
+    if quota_used is None:
         quota_used = raw_metrics.get("dd_calls_today")
     if quota_used is None:
         quota_used = budget.get("used_calls")
 
-    if norm_exit == 0 and fetched_new == 0 and updated == 0 and queued_now == 0:
+    if norm_exit == 0 and action in ("sync", "drain") and fetched_new == 0 and updated == 0 and queued_now == 0:
         status = "no_change"
 
     action_required = None
@@ -542,7 +581,10 @@ def _normalize_zhihu(
 
     # 映射 zhihu-sync 原始退出码（0/2/3/4/5）到 collector/v2 标准退出码
     if returncode == 0 and ok_val:
-        if action == "sync" and (
+        if action == "doctor" and payload.get("secret_configured") is False:
+            norm_exit = 50
+            status = "invalid"
+        elif action == "sync" and (
             failed_favlists > 0 or write_errors > 0 or dead_lettered > 0 or pending_left > 0
         ):
             norm_exit = 40
@@ -554,8 +596,18 @@ def _normalize_zhihu(
         norm_exit = 50
         status = "invalid"
     elif returncode == 3:
-        norm_exit = 10
-        status = "auth_required"
+        err_cat = str(payload.get("error_category") or "").strip().lower()
+        api_code = payload.get("api_code")
+        http_status = payload.get("http_status")
+        if err_cat == "rate_limit" or api_code in (30001, 30002) or http_status == 429:
+            norm_exit = 20
+            status = "rate_limited"
+        elif err_cat == "provider" or (isinstance(http_status, int) and http_status >= 500):
+            norm_exit = 53
+            status = "provider_error"
+        else:
+            norm_exit = 10
+            status = "auth_required"
     elif returncode == 4:
         norm_exit = 40
         status = "partial"
@@ -566,6 +618,8 @@ def _normalize_zhihu(
         norm_exit = 53
         status = "provider_error"
 
+    norm_exit, status = _reconcile_exit_status(norm_exit, status)
+
     action_required = None
     if norm_exit == 12:
         action_required = None
@@ -573,6 +627,8 @@ def _normalize_zhihu(
         action_required = f"请在 {spec.node} 端配置环境变量 ZHIHU_ACCESS_SECRET"
     elif norm_exit == 10:
         action_required = f"请在 {spec.node} 端检查 {spec.display_name} 开放平台密钥或重新执行 zhihu-sync login"
+    elif norm_exit == 20:
+        action_required = f"{spec.display_name} 触发接口限流或配额上限，请稍后自动重试"
     elif dead_letter > 0:
         action_required = f"{spec.display_name} 存在 {dead_letter} 条死信记录，可执行 zhihu-sync sync --retry-failed 复查"
     elif norm_exit == 40 and pending_left > 0 and failed_favlists == 0 and write_errors == 0:
@@ -611,12 +667,20 @@ def _normalize_generic(
     if raw_metrics is not None and not isinstance(raw_metrics, dict):
         return _invalid_envelope_result(spec, returncode, stderr, f"{spec.id} metrics 字段类型非法")
     norm_exit = returncode if returncode in EXIT_STATUS_MAP else 53
+    payload_exit = payload.get("exit_code")
+    if (
+        isinstance(payload_exit, int)
+        and not isinstance(payload_exit, bool)
+        and payload_exit in EXIT_STATUS_MAP
+        and payload_exit != 0
+        and norm_exit == 0
+    ):
+        norm_exit = payload_exit
     raw_status = payload.get("status")
     status = str(raw_status) if raw_status is not None else EXIT_STATUS_MAP.get(norm_exit, "provider_error")
     if status not in _VALID_STATUSES:
         return _invalid_envelope_result(spec, returncode, stderr, f"{spec.id} status 字段非法: {status}")
-    if norm_exit != 0 and status in ("ok", "no_change"):
-        status = EXIT_STATUS_MAP.get(norm_exit, "provider_error")
+    norm_exit, status = _reconcile_exit_status(norm_exit, status)
     metrics = dict(raw_metrics or {})
     return NormalizedResult(
         status=status,

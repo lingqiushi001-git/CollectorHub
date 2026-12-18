@@ -2,6 +2,15 @@
 
 本文档记录各版本的主要变更，采用 Keep a Changelog 格式。
 
+## [0.3.1] - 2026-12-18
+
+### 修复与加固
+
+- 修复图文/视频直抓（`providers/direct_image.py`、`providers/direct_video.py`）`Page.navigate` 异步竞态与全页关键词误判失效的问题：强制校验 `location.pathname` 包含目标 `noteId`，并仅在正文与媒体容器均缺失时才检测严格平台失效提示语。
+- 视频直抓优先按 `h264` 与 `480p-720p` 清晰度排序拉流，对齐 60MB 下载与 API 上限，超限视频直接标记 `needs_review`（`VIDEO_TOO_LARGE`）并清理暂存目录；流式异常兜底清理 `.tmp` 临时文件。
+- 强化 `providers/llm_openai.py`：读文件前先校验大小、图文加总体积上限、按模态区分超时（文本 45s / 图文 90s / 视频 240s）、对 429/5xx 增加指数退避重试并兼容 Python 3.9 `socket.timeout`。
+- 加固队列状态机（`store/db.py`、`core/queue_service.py`、`core/dispatch_service.py`、`cli.py`）：`queue export --claim` 支持租约领取、`queue apply` 幂等跳过已 `done` 条目、`queue fallback-api` 强制守卫缺失暂存媒体并限制最多重试 3 次、`--debug` 同步脱敏视频 API 密钥。
+
 ## [0.3.0] - 2026-12-16
 
 ### 新增

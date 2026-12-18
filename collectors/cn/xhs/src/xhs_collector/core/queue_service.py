@@ -14,10 +14,11 @@ from .quality_gate import (
 )
 
 _ALLOWED_SUMMARY_SOURCES = {"workbuddy", "api_fallback", "openai_compat", "manual"}
+DEFAULT_MAX_ATTEMPTS = 3
 _SUMMARY_REASONS = {
     "SUMMARY_DISABLED", "LLM_NOT_CONFIGURED", "LLM_AUTH_MISSING", "LLM_HTTP_ERROR",
     "LLM_TIMEOUT", "LLM_EMPTY_RESPONSE", "LLM_INVALID_JSON", "MULTIMODAL_INPUT_EMPTY",
-    "VIDEO_TOO_LARGE",
+    "VIDEO_TOO_LARGE", "STAGING_MEDIA_MISSING",
 }
 
 
@@ -77,8 +78,11 @@ def cleanup_staging(staging_root: Path, staging_dir: str) -> bool:
     directory = resolve_staging_dir(staging_root, staging_dir)
     if directory is None or not directory.exists():
         return False
-    shutil.rmtree(directory)
-    return True
+    try:
+        shutil.rmtree(directory)
+        return True
+    except OSError:
+        return False
 
 
 def _parse_image_names(raw_value):
@@ -116,9 +120,34 @@ class QueueService:
     def _now_iso(self):
         return self.now().astimezone(timezone.utc).isoformat(timespec="seconds")
 
-    def export_tasks(self, *, limit=None, include_failed=False):
+    def _mark_failed(self, note_id, reason, *, max_attempts=DEFAULT_MAX_ATTEMPTS, attempts_override=None, staging_dir=""):
+        with self.conn:
+            attempts = db.mark_summary_queue_failed(
+                self.conn,
+                self.profile,
+                note_id,
+                reason,
+                now=self._now_iso(),
+                attempts_override=attempts_override,
+            )
+            if attempts >= max_attempts:
+                self.conn.execute(
+                    "UPDATE content_state SET quality_status = 'needs_review' WHERE profile = ? AND note_id = ? AND quality_status != 'done'",
+                    (self.profile, note_id),
+                )
+        if attempts >= max_attempts:
+            cleanup_staging(self.staging_root, staging_dir or note_id)
+        return attempts
+
+    def export_tasks(self, *, limit=None, include_failed=False, claim=False, max_attempts=DEFAULT_MAX_ATTEMPTS):
         statuses = ("pending", "failed") if include_failed else ("pending",)
-        rows = db.list_summary_queue(self.conn, self.profile, statuses=statuses, limit=limit)
+        rows = db.list_summary_queue(
+            self.conn,
+            self.profile,
+            statuses=statuses,
+            limit=limit,
+            max_attempts=max_attempts if include_failed else None,
+        )
         tasks = []
         for row in rows:
             names = _parse_image_names(row["image_paths"])
@@ -139,8 +168,13 @@ class QueueService:
                 "recommended_model": "GLM-5.3-Flash" if video else "deepseek-v4.1-flash",
                 "enqueued_at": row["enqueued_at"],
                 "attempts": row["attempts"],
-                "status": row["status"],
+                "status": "processing" if claim else row["status"],
             })
+        if claim and tasks:
+            with self.conn:
+                db.claim_summary_queue(
+                    self.conn, self.profile, [t["note_id"] for t in tasks], now=self._now_iso(),
+                )
         return {"count": len(tasks), "tasks": tasks}
 
     def _save_completed(self, note, raw_text, summary, *, raw_source, summary_source, ai_model, staging_dir=""):
@@ -186,7 +220,7 @@ class QueueService:
     def apply_results(self, items, metrics):
         if not isinstance(items, list):
             raise CollectorError(Code.CONFIG_INVALID, "INVALID_QUEUE_PAYLOAD")
-        metrics.update(processed=0, succeeded=0, failed=0)
+        metrics.update(processed=0, succeeded=0, failed=0, skipped=0)
         reasons = Counter()
         metrics["reasons"] = reasons
         if self.output.resume():
@@ -194,78 +228,86 @@ class QueueService:
         if items:
             self.output.preflight_ledgers()
 
-        for entry in items:
-            metrics["processed"] += 1
-            if not isinstance(entry, dict):
-                metrics["failed"] += 1
-                reasons["INVALID_ITEM"] += 1
-                continue
-            note_id = entry.get("note_id")
-            if not isinstance(note_id, str) or not NOTE_ID.fullmatch(note_id):
-                metrics["failed"] += 1
-                reasons["INVALID_NOTE_ID"] += 1
-                continue
-            note = db.content_record(self.conn, self.profile, note_id)
-            if note is None:
-                metrics["failed"] += 1
-                reasons["NOTE_NOT_FOUND"] += 1
-                continue
-            queue_item = db.summary_queue_item(self.conn, self.profile, note_id)
-            summary = entry.get("summary")
-            if not isinstance(summary, str) or not summary.strip():
-                metrics["failed"] += 1
-                reasons["EMPTY_SUMMARY"] += 1
-                if queue_item is not None:
-                    with self.conn:
-                        db.mark_summary_queue_failed(
-                            self.conn, self.profile, note_id, "EMPTY_SUMMARY", now=self._now_iso(),
+        try:
+            for entry in items:
+                metrics["processed"] += 1
+                if not isinstance(entry, dict):
+                    metrics["failed"] += 1
+                    reasons["INVALID_ITEM"] += 1
+                    continue
+                note_id = entry.get("note_id")
+                if not isinstance(note_id, str) or not NOTE_ID.fullmatch(note_id):
+                    metrics["failed"] += 1
+                    reasons["INVALID_NOTE_ID"] += 1
+                    continue
+                note = db.content_record(self.conn, self.profile, note_id)
+                if note is None:
+                    metrics["failed"] += 1
+                    reasons["NOTE_NOT_FOUND"] += 1
+                    continue
+                queue_item = db.summary_queue_item(self.conn, self.profile, note_id)
+                if queue_item is not None and queue_item["status"] == "done":
+                    metrics["skipped"] += 1
+                    continue
+                summary = entry.get("summary")
+                if not isinstance(summary, str) or not summary.strip():
+                    metrics["failed"] += 1
+                    reasons["EMPTY_SUMMARY"] += 1
+                    if queue_item is not None:
+                        self._mark_failed(
+                            note_id, "EMPTY_SUMMARY", staging_dir=queue_item["staging_dir"],
                         )
-                continue
+                    continue
 
-            raw_text = entry.get("raw_text")
-            if not isinstance(raw_text, str) or not raw_text.strip():
-                if queue_item is not None and queue_item["raw_text"]:
-                    raw_text = queue_item["raw_text"]
+                raw_text = entry.get("raw_text")
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    if queue_item is not None and queue_item["raw_text"]:
+                        raw_text = queue_item["raw_text"]
+                    else:
+                        path = note["document_path"] or self.output.find_draft(note)
+                        document = self.output.read_draft(path) if path else None
+                        raw_text = document.raw_text if document else ""
+
+                summary_source = entry.get("summary_source") or "workbuddy"
+                if summary_source not in _ALLOWED_SUMMARY_SOURCES:
+                    metrics["failed"] += 1
+                    reasons["INVALID_SUMMARY_SOURCE"] += 1
+                    continue
+                default_model = "GLM-5.3-Flash" if note["note_type"] == "video" else "deepseek-v4.1-flash"
+                ai_model = entry.get("ai_model") or default_model
+                if not isinstance(ai_model, str) or not ai_model.strip():
+                    ai_model = default_model
+
+                safe_raw = _sanitize_text(raw_text, note)
+                safe_summary = _sanitize_text(summary, note)
+                raw_source = (queue_item["raw_source"] if queue_item else None) or note["raw_source"] or "direct_vlm"
+                staging_dir = queue_item["staging_dir"] if queue_item else note_id
+                ok, reason = self._save_completed(
+                    note, safe_raw, safe_summary,
+                    raw_source=raw_source, summary_source=summary_source, ai_model=ai_model,
+                    staging_dir=staging_dir,
+                )
+                if ok:
+                    metrics["succeeded"] += 1
                 else:
-                    path = note["document_path"] or self.output.find_draft(note)
-                    document = self.output.read_draft(path) if path else None
-                    raw_text = document.raw_text if document else ""
-
-            summary_source = entry.get("summary_source") or "workbuddy"
-            if summary_source not in _ALLOWED_SUMMARY_SOURCES:
-                metrics["failed"] += 1
-                reasons["INVALID_SUMMARY_SOURCE"] += 1
-                continue
-            default_model = "GLM-5.3-Flash" if note["note_type"] == "video" else "deepseek-v4.1-flash"
-            ai_model = entry.get("ai_model") or default_model
-            if not isinstance(ai_model, str) or not ai_model.strip():
-                ai_model = default_model
-
-            safe_raw = _sanitize_text(raw_text, note)
-            safe_summary = _sanitize_text(summary, note)
-            raw_source = (queue_item["raw_source"] if queue_item else None) or note["raw_source"] or "direct_vlm"
-            staging_dir = queue_item["staging_dir"] if queue_item else note_id
-            ok, reason = self._save_completed(
-                note, safe_raw, safe_summary,
-                raw_source=raw_source, summary_source=summary_source, ai_model=ai_model,
-                staging_dir=staging_dir,
-            )
-            if ok:
-                metrics["succeeded"] += 1
-            else:
-                metrics["failed"] += 1
-                reasons[reason] += 1
-                if queue_item is not None:
-                    with self.conn:
-                        db.mark_summary_queue_failed(
-                            self.conn, self.profile, note_id, reason, now=self._now_iso(),
-                        )
-
-        self.output.flush()
+                    metrics["failed"] += 1
+                    reasons[reason] += 1
+                    if queue_item is not None:
+                        self._mark_failed(note_id, reason, staging_dir=staging_dir)
+        finally:
+            self.output.flush()
         if metrics["failed"]:
             raise CollectorError(Code.PARTIAL_SUCCESS, "QUEUE_APPLY_INCOMPLETE")
 
-    def fallback_api(self, metrics, *, stale_minutes=60, limit=None, include_failed=False):
+    def fallback_api(
+        self,
+        metrics,
+        *,
+        stale_minutes=60,
+        limit=None,
+        include_failed=False,
+        max_attempts=DEFAULT_MAX_ATTEMPTS,
+    ):
         metrics.update(processed=0, succeeded=0, failed=0, api_calls=0)
         reasons = Counter()
         metrics["reasons"] = reasons
@@ -279,91 +321,118 @@ class QueueService:
                 self.now().astimezone(timezone.utc) - timedelta(minutes=stale_minutes)
             ).isoformat(timespec="seconds")
         rows = db.list_summary_queue(
-            self.conn, self.profile, statuses=statuses, limit=limit, stale_before=stale_before,
+            self.conn,
+            self.profile,
+            statuses=statuses,
+            limit=limit,
+            stale_before=stale_before,
+            include_expired_processing=True,
+            max_attempts=max_attempts,
         )
         if not rows:
             return
         self.output.preflight_ledgers()
 
-        for row in rows:
-            metrics["processed"] += 1
-            note_id = row["note_id"]
-            note = db.content_record(self.conn, self.profile, note_id)
-            if note is None:
-                metrics["failed"] += 1
-                reasons["NOTE_NOT_FOUND"] += 1
-                continue
-            names = _parse_image_names(row["image_paths"])
-            images = resolve_staging_images(self.staging_root, row["staging_dir"], names)
-            video_name = row["video_path"] if "video_path" in row.keys() else ""
-            video = resolve_staging_video(self.staging_root, row["staging_dir"], video_name)
-            safe_raw = _sanitize_text(row["raw_text"], row)
-            if video is not None:
-                result = self.summary.extract_and_summarize_video(
-                    safe_raw, video, title=row["title"], author=row["author"],
-                    allow_queue_fallback=True,
-                )
-                if result.sent or result.status == "ok":
-                    metrics["api_calls"] += 1
-                if result.status != "ok":
-                    reason = result.reason if result.reason in _SUMMARY_REASONS else "SUMMARY_QUALITY_FAILED"
+        try:
+            for row in rows:
+                metrics["processed"] += 1
+                note_id = row["note_id"]
+                note = db.content_record(self.conn, self.profile, note_id)
+                if note is None:
                     metrics["failed"] += 1
-                    reasons[reason] += 1
-                    with self.conn:
-                        db.mark_summary_queue_failed(
-                            self.conn, self.profile, note_id, reason, now=self._now_iso(),
-                        )
+                    reasons["NOTE_NOT_FOUND"] += 1
                     continue
-                final_raw, final_summary, model = result.raw_text, result.summary, result.model
-            elif images:
-                result = self.summary.extract_and_summarize(
-                    safe_raw, images, title=row["title"], author=row["author"],
-                    allow_queue_fallback=True,
-                )
-                if result.sent or result.status == "ok":
-                    metrics["api_calls"] += 1
-                if result.status != "ok":
-                    reason = result.reason if result.reason in _SUMMARY_REASONS else "SUMMARY_QUALITY_FAILED"
+                names = _parse_image_names(row["image_paths"])
+                images = resolve_staging_images(self.staging_root, row["staging_dir"], names)
+                video_name = row["video_path"] if "video_path" in row.keys() else ""
+                video = resolve_staging_video(self.staging_root, row["staging_dir"], video_name)
+                if (bool(video_name) and video is None) or (bool(names) and not images):
                     metrics["failed"] += 1
-                    reasons[reason] += 1
-                    with self.conn:
-                        db.mark_summary_queue_failed(
-                            self.conn, self.profile, note_id, reason, now=self._now_iso(),
-                        )
-                    continue
-                final_raw, final_summary, model = result.raw_text, result.summary, result.model
-            else:
-                result = self.summary.summarize(safe_raw, allow_queue_fallback=True)
-                if result.sent or result.status == "ok":
-                    metrics["api_calls"] += 1
-                if result.status != "ok":
-                    reason = result.reason if result.reason in _SUMMARY_REASONS else "SUMMARY_QUALITY_FAILED"
-                    metrics["failed"] += 1
-                    reasons[reason] += 1
-                    with self.conn:
-                        db.mark_summary_queue_failed(
-                            self.conn, self.profile, note_id, reason, now=self._now_iso(),
-                        )
-                    continue
-                final_raw, final_summary, model = safe_raw, result.text, result.model
-
-            ok, reason = self._save_completed(
-                note, _sanitize_text(final_raw, note), _sanitize_text(final_summary, note),
-                raw_source=row["raw_source"] or "direct_vlm",
-                summary_source="api_fallback",
-                ai_model=model or self.config.values["llm"]["model"] or "openai_compat",
-                staging_dir=row["staging_dir"],
-            )
-            if ok:
-                metrics["succeeded"] += 1
-            else:
-                metrics["failed"] += 1
-                reasons[reason] += 1
-                with self.conn:
-                    db.mark_summary_queue_failed(
-                        self.conn, self.profile, note_id, reason, now=self._now_iso(),
+                    reasons["STAGING_MEDIA_MISSING"] += 1
+                    self._mark_failed(
+                        note_id,
+                        "STAGING_MEDIA_MISSING",
+                        max_attempts=max_attempts,
+                        staging_dir=row["staging_dir"],
                     )
+                    continue
 
-        self.output.flush()
+                safe_raw = _sanitize_text(row["raw_text"], row)
+                if video is not None:
+                    result = self.summary.extract_and_summarize_video(
+                        safe_raw, video, title=row["title"], author=row["author"],
+                        allow_queue_fallback=True,
+                    )
+                    if result.sent or result.status == "ok":
+                        metrics["api_calls"] += 1
+                    if result.status != "ok":
+                        reason = result.reason if result.reason in _SUMMARY_REASONS else "SUMMARY_QUALITY_FAILED"
+                        metrics["failed"] += 1
+                        reasons[reason] += 1
+                        self._mark_failed(
+                            note_id,
+                            reason,
+                            max_attempts=max_attempts,
+                            attempts_override=max_attempts if reason == "VIDEO_TOO_LARGE" else None,
+                            staging_dir=row["staging_dir"],
+                        )
+                        continue
+                    final_raw, final_summary, model = result.raw_text, result.summary, result.model
+                elif images:
+                    result = self.summary.extract_and_summarize(
+                        safe_raw, images, title=row["title"], author=row["author"],
+                        allow_queue_fallback=True,
+                    )
+                    if result.sent or result.status == "ok":
+                        metrics["api_calls"] += 1
+                    if result.status != "ok":
+                        reason = result.reason if result.reason in _SUMMARY_REASONS else "SUMMARY_QUALITY_FAILED"
+                        metrics["failed"] += 1
+                        reasons[reason] += 1
+                        self._mark_failed(
+                            note_id,
+                            reason,
+                            max_attempts=max_attempts,
+                            staging_dir=row["staging_dir"],
+                        )
+                        continue
+                    final_raw, final_summary, model = result.raw_text, result.summary, result.model
+                else:
+                    result = self.summary.summarize(safe_raw, allow_queue_fallback=True)
+                    if result.sent or result.status == "ok":
+                        metrics["api_calls"] += 1
+                    if result.status != "ok":
+                        reason = result.reason if result.reason in _SUMMARY_REASONS else "SUMMARY_QUALITY_FAILED"
+                        metrics["failed"] += 1
+                        reasons[reason] += 1
+                        self._mark_failed(
+                            note_id,
+                            reason,
+                            max_attempts=max_attempts,
+                            staging_dir=row["staging_dir"],
+                        )
+                        continue
+                    final_raw, final_summary, model = safe_raw, result.text, result.model
+
+                ok, reason = self._save_completed(
+                    note, _sanitize_text(final_raw, note), _sanitize_text(final_summary, note),
+                    raw_source=row["raw_source"] or "direct_vlm",
+                    summary_source="api_fallback",
+                    ai_model=model or self.config.values["llm"]["model"] or "openai_compat",
+                    staging_dir=row["staging_dir"],
+                )
+                if ok:
+                    metrics["succeeded"] += 1
+                else:
+                    metrics["failed"] += 1
+                    reasons[reason] += 1
+                    self._mark_failed(
+                        note_id,
+                        reason,
+                        max_attempts=max_attempts,
+                        staging_dir=row["staging_dir"],
+                    )
+        finally:
+            self.output.flush()
         if metrics["failed"]:
             raise CollectorError(Code.PARTIAL_SUCCESS, "QUEUE_FALLBACK_INCOMPLETE")

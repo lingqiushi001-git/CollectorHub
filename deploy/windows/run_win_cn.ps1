@@ -27,14 +27,17 @@ $SrcPath = Join-Path $RepoRoot "src"
 $env:PYTHONPATH = if ($env:PYTHONPATH) { "$SrcPath;$($env:PYTHONPATH)" } else { $SrcPath }
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {}
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 $LocalApp = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE ".collector-hub" }
 $LogDir = Join-Path $LocalApp "collector-hub\logs"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $Today = Get-Date -Format "yyyy-MM-dd"
-$LogFile = Join-Path $LogDir "win-cn_$Today.log"
+$SafeActionTag = ($Action -replace '[^A-Za-z0-9_-]', '_')
+$LogFile = Join-Path $LogDir "win-cn_${SafeActionTag}_${Today}.log"
 
 if ($RetentionDays -gt 0) {
     $Cutoff = (Get-Date).AddDays(-$RetentionDays)
@@ -46,19 +49,11 @@ if ($RetentionDays -gt 0) {
 $RunExe = $PythonExe
 $RunDir = $RepoRoot
 if ($Action -eq "xhs-fallback") {
-    $XhsRoot = Join-Path $RepoRoot "collectors\cn\xhs"
-    $XhsSrc = Join-Path $XhsRoot "src"
-    $XhsVenvPy = Join-Path $XhsRoot ".venv\Scripts\python.exe"
-    if (Test-Path -LiteralPath $XhsVenvPy -PathType Leaf) {
-        $RunExe = $XhsVenvPy
-    }
-    $RunDir = $XhsRoot
-    $env:PYTHONPATH = if ($env:PYTHONPATH) { "$XhsSrc;$($env:PYTHONPATH)" } else { $XhsSrc }
-    $env:XHS_HOME = Join-Path $LocalApp "collector-hub\profiles\xhs"
+    $CmdArgs = @("-B", "-m", "hub", "--node", "win-cn")
     if ($DeliverableRoot) {
-        $env:XHS_OUTPUT_DIR = Join-Path $DeliverableRoot "01-采集产物\小红书"
+        $CmdArgs += @("--deliverable-root", $DeliverableRoot)
     }
-    $CmdArgs = @("-B", "-m", "xhs_collector", "--json", "queue", "fallback-api", "--stale-minutes", "$StaleMinutes")
+    $CmdArgs += @("run", "--action", "drain", "--platform", "xhs", "--stale-minutes", "$StaleMinutes")
 } else {
     $CmdArgs = @("-B", "-m", "hub", "--node", "win-cn")
     if ($DeliverableRoot) {

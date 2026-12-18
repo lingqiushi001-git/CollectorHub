@@ -218,9 +218,35 @@ def ts_to_date(ts: Any) -> str:
         return str(ts)[:10] or "未知日期"
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    out_chars: List[str] = []
+    used = 0
+    for ch in text:
+        ch_bytes = len(ch.encode("utf-8"))
+        if used + ch_bytes > max_bytes:
+            break
+        out_chars.append(ch)
+        used += ch_bytes
+    return "".join(out_chars).rstrip(" .")
+
+
 def build_stem(title: str, typ: str, author: str, fav_date: str) -> str:
-    tcn = TYPE_CN.get(typ, typ or "未知")
-    return f"{sanitize_filename(title, 60)}-{tcn}-{sanitize_filename(author, 20)}-{fav_date}"
+    tcn = sanitize_filename(TYPE_CN.get(typ, typ or "未知"), 16)
+    safe_author = sanitize_filename(author, 20)
+    safe_date = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]", "", str(fav_date or ""))[:16] or "未知日期"
+    suffix = f"-{tcn}-{safe_author}-{safe_date}"
+    max_title_bytes = max(24, 200 - len(suffix.encode("utf-8")))
+    safe_title = sanitize_filename(title, 60)
+    if len(safe_title.encode("utf-8")) > max_title_bytes:
+        ellipsis = "…"
+        budget = max(8, max_title_bytes - len(ellipsis.encode("utf-8")))
+        safe_title = (_truncate_utf8_bytes(safe_title.rstrip("…"), budget) or "无标题") + ellipsis
+    return f"{safe_title}{suffix}"
 
 
 def _yaml_quote(v: Any) -> str:
@@ -402,6 +428,13 @@ def write_markdown_archive(
         while path.exists():
             idx += 1
             path = target_dir / f"{stem}({idx}).md"
+        base_resolved = target_dir.resolve()
+        try:
+            path_resolved = path.resolve()
+        except OSError as exc:
+            raise ValueError(f"归档路径解析失败: {exc}") from exc
+        if not path_resolved.is_relative_to(base_resolved) or path_resolved == base_resolved:
+            raise ValueError("归档路径越界")
 
     title = str(meta.get("title") or "无标题")
     tcn = str(meta.get("type") or "未知")

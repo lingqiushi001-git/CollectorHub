@@ -1,6 +1,7 @@
 {
   "name": "zhihu-sync",
   "displayName": "Zhihu Sync",
+  "version": "0.2.3",
   "description": "增量归档知乎收藏，生成 Markdown、收藏记录和链接索引。",
   "suggestedPrompts": [
     "检查知乎同步状态、配置和目录。",

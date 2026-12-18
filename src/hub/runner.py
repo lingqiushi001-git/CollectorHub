@@ -237,6 +237,14 @@ def _cleanup_old_error_bundles(errors_dir: Path, *, max_age_days: int = 30, max_
                 pass
 
 
+def _extra_redact_paths(cfg: HubConfig) -> List[str]:
+    return [
+        str(p)
+        for p in (cfg.deliverable_root, cfg.state_root, cfg.repo_root)
+        if p is not None
+    ]
+
+
 def _write_error_bundle(
     cfg: HubConfig,
     *,
@@ -250,10 +258,11 @@ def _write_error_bundle(
 ) -> Optional[str]:
     if cfg.deliverable_root is None:
         return None
+    extra_paths = _extra_redact_paths(cfg)
     errors_dir = cfg.node_ops_dir() / "errors"
     bundle_path = errors_dir / f"{run_id}_{spec.id}.json"
-    safe_stdout = redact_text(stdout)
-    safe_stderr = redact_text(stderr)
+    safe_stdout = redact_text(stdout, extra_paths=extra_paths)
+    safe_stderr = redact_text(stderr, extra_paths=extra_paths)
     bundle = redact_value(
         {
             "schema_version": "error-bundle/v1",
@@ -264,12 +273,13 @@ def _write_error_bundle(
             "git_commit": git_commit,
             "exit_code": norm.exit_code,
             "status": norm.status,
-            "command_redacted": redact_command(cmd),
+            "command_redacted": redact_command(cmd, extra_paths=extra_paths),
             "stdout_truncated": len(safe_stdout) > 4000,
             "stderr_truncated": len(safe_stderr) > 8000,
             "stdout_excerpt_redacted": safe_stdout[-4000:],
             "stderr_redacted": safe_stderr[-8000:],
-        }
+        },
+        extra_paths=extra_paths,
     )
     atomic_write_json(bundle_path, bundle)
     _cleanup_old_error_bundles(errors_dir)
@@ -285,6 +295,7 @@ def run_node_pipeline(
     force: bool = False,
     skip_catalog: bool = False,
     skip_jitter: bool = False,
+    stale_minutes: int = 60,
     subprocess_run: Optional[SubprocessRunFn] = None,
     vpn_fetch_fn: Optional[HttpFetchFn] = None,
 ) -> Dict[str, Any]:
@@ -300,6 +311,7 @@ def run_node_pipeline(
                 force=force,
                 skip_catalog=skip_catalog,
                 skip_jitter=skip_jitter,
+                stale_minutes=stale_minutes,
                 subprocess_run=subprocess_run,
                 vpn_fetch_fn=vpn_fetch_fn,
             )
@@ -325,6 +337,7 @@ def _run_node_pipeline_locked(
     force: bool = False,
     skip_catalog: bool = False,
     skip_jitter: bool = False,
+    stale_minutes: int = 60,
     subprocess_run: Optional[SubprocessRunFn] = None,
     vpn_fetch_fn: Optional[HttpFetchFn] = None,
 ) -> Dict[str, Any]:
@@ -482,6 +495,28 @@ def _run_node_pipeline_locked(
             continue
 
         source_dir = cfg.resolve_collector_source(spec)
+        if action == "drain" and spec.adapter != "xhs":
+            record = {
+                "schema_version": "ops-run/v1",
+                "run_id": run_id,
+                "node_id": cfg.node_id,
+                "platform": spec.id,
+                "region": spec.region,
+                "action": action,
+                "dry_run": bool(dry_run),
+                "started_at": started_at.isoformat(),
+                "finished_at": now_local(cfg.timezone).isoformat(),
+                "duration_sec": 0.0,
+                "status": "skipped",
+                "exit_code": 0,
+                "message": f"{spec.display_name} 无异步队列兜底通道，跳过 drain",
+                "retry_at": None,
+                "action_required": None,
+                "error_bundle_rel_path": None,
+                "metrics": {},
+            }
+            runs.append(record)
+            continue
         if source_dir is None:
             norm = NormalizedResult(
                 status="env_unavailable",
@@ -491,7 +526,14 @@ def _run_node_pipeline_locked(
             )
             err_rel = None
         else:
-            inv = build_invocation(cfg, spec, source_dir, action, dry_run=dry_run)
+            inv = build_invocation(
+                cfg,
+                spec,
+                source_dir,
+                action,
+                dry_run=dry_run,
+                stale_minutes=stale_minutes,
+            )
             cmd_used = inv.command
             try:
                 proc = runner(
@@ -543,11 +585,16 @@ def _run_node_pipeline_locked(
                     err_rel = None
                     overall_exit = _pick_higher_severity_exit(overall_exit, 52)
 
+        extra_paths = _extra_redact_paths(cfg)
         duration_sec = round(time.monotonic() - t0, 3)
-        safe_message = redact_text(norm.message)
-        safe_action = redact_text(norm.action_required) if norm.action_required else None
-        safe_retry_at = redact_text(str(norm.retry_at)) if norm.retry_at is not None else None
-        safe_metrics = redact_value(norm.metrics)
+        safe_message = redact_text(norm.message, extra_paths=extra_paths)
+        safe_action = redact_text(norm.action_required, extra_paths=extra_paths) if norm.action_required else None
+        safe_retry_at = (
+            redact_text(str(norm.retry_at), extra_paths=extra_paths)
+            if norm.retry_at is not None
+            else None
+        )
+        safe_metrics = redact_value(norm.metrics, extra_paths=extra_paths)
         record = {
             "schema_version": "ops-run/v1",
             "run_id": run_id,
@@ -581,9 +628,21 @@ def _run_node_pipeline_locked(
 
         overall_exit = _pick_higher_severity_exit(overall_exit, norm.exit_code)
 
-        # 同步完成后刷新本平台内容资产分片索引（全相对路径）
-        catalog_done = True if (action != "sync" or dry_run or skip_catalog) else False
-        if action == "sync" and not dry_run and not skip_catalog and cfg.deliverable_root is not None:
+        # 同步（或 drain 成功/有更新）完成后刷新本平台内容资产分片索引（全相对路径）
+        should_refresh_catalog = (
+            not dry_run
+            and not skip_catalog
+            and cfg.deliverable_root is not None
+            and (
+                action == "sync"
+                or (
+                    action == "drain"
+                    and (norm.exit_code == 0 or int(norm.metrics.get("updated", 0) or 0) > 0)
+                )
+            )
+        )
+        catalog_done = True if (action != "sync" or dry_run) else False
+        if should_refresh_catalog:
             try:
                 cat_rep = scan_platform_catalog(cfg, spec)
                 catalog_reports.append(cat_rep)

@@ -440,13 +440,50 @@ def summary_queue_item(conn, profile, note_id):
     ).fetchone()
 
 
-def list_summary_queue(conn, profile, *, statuses=("pending",), limit=None, stale_before=None):
+def claim_summary_queue(conn, profile, note_ids, *, now=None):
+    if not note_ids:
+        return 0
+    timestamp = utc_now() if now is None else now
+    placeholders = ",".join("?" for _ in note_ids)
+    cur = conn.execute(
+        f"""UPDATE summary_queue
+        SET status = 'processing', claimed_at = ?, updated_at = ?
+        WHERE profile = ? AND status IN ('pending', 'failed') AND note_id IN ({placeholders})""",
+        [timestamp, timestamp, profile, *note_ids],
+    )
+    return cur.rowcount
+
+
+def list_summary_queue(
+    conn,
+    profile,
+    *,
+    statuses=("pending",),
+    limit=None,
+    stale_before=None,
+    include_expired_processing=False,
+    max_attempts=None,
+):
     placeholders = ",".join("?" for _ in statuses)
-    params = [profile, *statuses]
-    clauses = ["q.profile = ?", f"q.status IN ({placeholders})"]
-    if stale_before is not None:
-        clauses.append("q.enqueued_at <= ?")
+    params = [profile]
+    clauses = ["q.profile = ?"]
+    if stale_before is not None and include_expired_processing:
+        clauses.append(
+            f"((q.status IN ({placeholders}) AND q.enqueued_at <= ?) "
+            "OR (q.status = 'processing' AND COALESCE(q.claimed_at, q.updated_at) <= ?))"
+        )
+        params.extend(statuses)
         params.append(stale_before)
+        params.append(stale_before)
+    else:
+        clauses.append(f"q.status IN ({placeholders})")
+        params.extend(statuses)
+        if stale_before is not None:
+            clauses.append("q.enqueued_at <= ?")
+            params.append(stale_before)
+    if max_attempts is not None:
+        clauses.append("q.attempts < ?")
+        params.append(int(max_attempts))
     sql = (
         """SELECT q.*, c.title, c.author, c.collected_at, c.xsec_token,
         s.document_path, s.quality_status, p.draft_md
@@ -474,14 +511,27 @@ def mark_summary_queue_done(conn, profile, note_id, *, now=None):
     )
 
 
-def mark_summary_queue_failed(conn, profile, note_id, reason, *, now=None):
+def mark_summary_queue_failed(conn, profile, note_id, reason, *, now=None, attempts_override=None):
     timestamp = utc_now() if now is None else now
-    conn.execute(
-        """UPDATE summary_queue
-        SET status = 'failed', last_error = ?, attempts = attempts + 1, updated_at = ?
-        WHERE profile = ? AND note_id = ?""",
-        (reason, timestamp, profile, note_id),
-    )
+    if attempts_override is not None:
+        conn.execute(
+            """UPDATE summary_queue
+            SET status = 'failed', last_error = ?, attempts = ?, updated_at = ?
+            WHERE profile = ? AND note_id = ? AND status != 'done'""",
+            (reason, int(attempts_override), timestamp, profile, note_id),
+        )
+    else:
+        conn.execute(
+            """UPDATE summary_queue
+            SET status = 'failed', last_error = ?, attempts = attempts + 1, updated_at = ?
+            WHERE profile = ? AND note_id = ? AND status != 'done'""",
+            (reason, timestamp, profile, note_id),
+        )
+    row = conn.execute(
+        "SELECT attempts FROM summary_queue WHERE profile = ? AND note_id = ?",
+        (profile, note_id),
+    ).fetchone()
+    return int(row["attempts"]) if row else 0
 
 
 def summary_queue_counts(conn, profile):

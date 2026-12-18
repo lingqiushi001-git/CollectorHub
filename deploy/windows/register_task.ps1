@@ -25,10 +25,23 @@ param(
     [switch]$SkipFallback,
 
     [Parameter(Mandatory = $false)]
+    [switch]$Uninstall,
+
+    [Parameter(Mandatory = $false)]
     [string]$PythonExe = "python"
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($Uninstall) {
+    foreach ($NameToRemove in @($TaskName, $FallbackTaskName)) {
+        if ($NameToRemove) {
+            Unregister-ScheduledTask -TaskName $NameToRemove -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Host "已卸载 Windows 定时任务：'$TaskName' 与 '$FallbackTaskName'"
+    exit 0
+}
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $RunnerScript = Join-Path $PSScriptRoot "run_win_cn.ps1"
@@ -141,14 +154,19 @@ if ($PSBoundParameters.ContainsKey('PythonExe')) {
     }
 }
 
+$QuotedDeliverable = $null
+if ($DeliverableRoot) {
+    $QuotedDeliverable = if ($DeliverableRoot.EndsWith("\")) { "$DeliverableRoot\" } else { $DeliverableRoot }
+}
+
 $ArgParts = @(
     "-NoProfile",
     "-ExecutionPolicy", "Bypass",
     "-File", "`"$RunnerScript`"",
     "-PythonExe", "`"$ResolvedPy`""
 )
-if ($DeliverableRoot) {
-    $ArgParts += @("-DeliverableRoot", "`"$DeliverableRoot`"")
+if ($QuotedDeliverable) {
+    $ArgParts += @("-DeliverableRoot", "`"$QuotedDeliverable`"")
 }
 $Arguments = $ArgParts -join " "
 
@@ -183,8 +201,8 @@ if (-not $SkipFallback) {
         "-Action", "xhs-fallback",
         "-StaleMinutes", "60"
     )
-    if ($DeliverableRoot) {
-        $FallbackArgParts += @("-DeliverableRoot", "`"$DeliverableRoot`"")
+    if ($QuotedDeliverable) {
+        $FallbackArgParts += @("-DeliverableRoot", "`"$QuotedDeliverable`"")
     }
     $FallbackArguments = $FallbackArgParts -join " "
     $FallbackAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $FallbackArguments -WorkingDirectory $RepoRoot
@@ -197,6 +215,8 @@ if (-not $SkipFallback) {
         -Principal $Principal `
         -Force | Out-Null
     Write-Host "已注册 Windows 兜底任务 '$FallbackTaskName'：每日 $FallbackTime 检查超时未消费的小红书队列并触发 API 兜底（队列为空时 0 费用退出）。"
+} else {
+    Unregister-ScheduledTask -TaskName $FallbackTaskName -Confirm:$false -ErrorAction SilentlyContinue
 }
 
 Write-Host "Python：$ResolvedPy"

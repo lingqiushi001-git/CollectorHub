@@ -8,9 +8,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
+import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -48,13 +51,67 @@ class VpnGateResult:
         return asdict(self)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _is_disallowed_ip(ip_obj: ipaddress._BaseAddress) -> bool:
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_https_url(url: str, *, resolve_dns: bool = False) -> Optional[str]:
+    if not isinstance(url, str) or not url.strip():
+        return "URL 为空"
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError as exc:
+        return f"URL 解析失败: {exc}"
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return f"仅允许 https:// 协议且必须包含主机名: {parts.scheme or 'empty'}"
+    host = parts.hostname.strip().rstrip(".")
+    if host.lower() == "localhost" or host.lower().endswith(".local"):
+        return f"禁止访问本地主机: {host}"
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None and _is_disallowed_ip(ip_literal):
+        return f"禁止访问私网/回环 IP: {host}"
+    if resolve_dns and ip_literal is None:
+        try:
+            infos = socket.getaddrinfo(host, parts.port or 443, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            return f"DNS 解析失败: {exc}"
+        for info in infos:
+            addr_raw = info[4][0].split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_raw)
+            except ValueError:
+                continue
+            if _is_disallowed_ip(resolved_ip):
+                return f"目标域名解析到受限地址: {addr_raw}"
+    return None
+
+
 def _default_fetch(url: str, timeout: float) -> tuple[int, str]:
+    err = _validate_https_url(url, resolve_dns=True)
+    if err:
+        raise ValueError(err)
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "collector-hub-vpn-gate/0.1"},
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:
         body = resp.read(16384).decode("utf-8", errors="replace")
         return int(getattr(resp, "status", 200)), body
 
@@ -94,8 +151,21 @@ def check_vpn_gate(
     used_probe: Optional[str] = None
     probe_errors: List[str] = []
 
-    for url in probe_urls:
+    if isinstance(probe_urls, str):
+        probe_list = [probe_urls]
+    else:
+        probe_list = list(probe_urls)
+    if isinstance(connectivity_check_urls, str):
+        conn_raw_list = [connectivity_check_urls]
+    else:
+        conn_raw_list = list(connectivity_check_urls)
+
+    for url in probe_list:
         if not isinstance(url, str) or not url.strip():
+            continue
+        url_err = _validate_https_url(url, resolve_dns=False)
+        if url_err:
+            probe_errors.append(f"{url}: {url_err}")
             continue
         for attempt in range(retries + 1):
             try:
@@ -151,7 +221,7 @@ def check_vpn_gate(
 
     connectivity_ok = False
     conn_errors: List[str] = []
-    check_list = [u for u in connectivity_check_urls if isinstance(u, str) and u.strip()]
+    check_list = [u for u in conn_raw_list if isinstance(u, str) and u.strip()]
     if not check_list:
         return VpnGateResult(
             ok=False,
@@ -164,6 +234,10 @@ def check_vpn_gate(
         )
 
     for url in check_list:
+        url_err = _validate_https_url(url, resolve_dns=False)
+        if url_err:
+            conn_errors.append(f"{url}: {url_err}")
+            continue
         for attempt in range(retries + 1):
             try:
                 status, _ = fetcher(url, timeout_sec)

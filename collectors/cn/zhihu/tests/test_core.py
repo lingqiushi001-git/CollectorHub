@@ -1014,6 +1014,40 @@ class TestReleaseRegressions(unittest.TestCase):
         self.assertIn("独立问题数：**1**（其中 0 个", report)
         self.assertNotIn("| 2 |  | - |", report)
 
+    def test_v041_openapi_classification_redaction_and_stem_safety(self):
+        fake_secret = "zhihu_secret_for_redaction_test_12345"
+        with mock.patch.dict(os.environ, {"ZHIHU_ACCESS_SECRET": fake_secret}), \
+             mock.patch.object(
+                 openapi.ZhihuOpenClient,
+                 "list_favlists",
+                 side_effect=openapi.OpenAPIError(
+                     f"Code=30001 echo={fake_secret}",
+                     category="rate_limit",
+                     api_code=30001,
+                 ),
+             ):
+            rc, payload = self.run_cli("check")
+        self.assertEqual(rc, 3)
+        self.assertEqual(payload["error_category"], "rate_limit")
+        self.assertEqual(payload["api_code"], 30001)
+        self.assertNotIn(fake_secret, payload["error"])
+
+        stem = markdown.build_stem("超长中文标题" * 20, "../../evil_type", "作者" * 15, "../../2026-12-18")
+        self.assertNotIn("..", stem)
+        self.assertNotIn("/", stem)
+        self.assertLessEqual(len(f"{stem}(99).md".encode("utf-8")), 255)
+
+        cfg = config.load_config(str(self.settings))
+        with self.assertRaises(ValueError):
+            markdown.write_markdown_archive(
+                target_dir=cfg.articles_dir,
+                stem="../escape",
+                meta={"title": "t", "type": "文章", "author": "a", "fav_date": "2026-12-18"},
+                body="body",
+            )
+
+        self.assertFalse(any(isinstance(h, openapi.urllib.request.HTTPRedirectHandler) and type(h) is openapi.urllib.request.HTTPRedirectHandler for h in openapi._DIRECT_OPENER.handlers))
+
 
 if __name__ == "__main__":
     unittest.main()

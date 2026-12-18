@@ -87,12 +87,9 @@ def _extract_script(note_id: str) -> str:
     target_id = json.dumps(note_id)
     return f"""(() => {{
   if (!{allowed}.includes(location.origin)) return null;
+  if (document.readyState === 'loading') return null;
   const noteId = {target_id};
-  const bodyText = (document.body && document.body.innerText || '').slice(0, 4000);
-  const limited = /操作频繁|请求频繁|验证码|安全验证|请先登录|扫码登录|访问受限/.test(bodyText)
-    && !document.querySelector('#detail-desc, .note-text, .swiper-slide img');
-  const deleted = /笔记已被删除|该笔记已删除|内容已删除|已失效/.test(bodyText);
-  const unavailable = deleted || /当前笔记暂时无法浏览|笔记不存在|内容不可见|违规/.test(bodyText);
+  if (!location.pathname.includes('/explore/' + noteId)) return null;
 
   let desc = '';
   const urls = [];
@@ -135,6 +132,16 @@ def _extract_script(note_id: str) -> str:
       if (src && !/avatar|icon|logo/i.test(src)) pushUrl(src);
     }}
   }}
+
+  const hasMediaOrDesc = Boolean(
+    desc || urls.length || document.querySelector('#detail-desc, .note-content .desc, .note-text, .swiper-slide img, .note-slider img')
+  );
+  const bodyText = (document.body && document.body.innerText || '').slice(0, 4000);
+  const limited = !hasMediaOrDesc
+    && /操作频繁|请求频繁|验证码|安全验证|请先登录|扫码登录|访问受限/.test(bodyText);
+  const noEntry = !(noteObj && typeof noteObj === 'object') && !hasMediaOrDesc;
+  const deleted = noEntry && /笔记已被删除|该笔记已删除|内容已删除|该笔记已失效|笔记已失效/.test(bodyText);
+  const unavailable = deleted || (noEntry && /当前笔记暂时无法浏览|笔记不存在|内容不可见|内容涉嫌违规|该笔记涉嫌违规/.test(bodyText));
 
   const ready = Boolean(desc || urls.length || unavailable || limited);
   return {{
@@ -258,7 +265,7 @@ class DirectImageProvider:
         except CDPError:
             return ExtractResult("page_transient", reason="cdp_interrupted", sent=False)
 
-        if not isinstance(state, dict):
+        if not isinstance(state, dict) or not state.get("ready"):
             return ExtractResult("page_transient", reason="DIRECT_PAGE_TRANSIENT", sent=True)
         if state.get("limited"):
             return ExtractResult("channel_rate_limited", reason="DIRECT_RATE_LIMITED", sent=True)

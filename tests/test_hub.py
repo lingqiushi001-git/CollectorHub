@@ -72,7 +72,7 @@ class TestYamlAndConfig(unittest.TestCase):
 
         cfg = load_hub_config(repo_root=REPO_ROOT, node_id_override="win-cn")
         cn = cfg.collectors_for_node("win-cn", only_enabled=True)
-        self.assertEqual([c.id for c in cn], ["wechat", "zhihu", "xhs"])
+        self.assertEqual([c.id for c in cn], ["xhs", "wechat", "zhihu"])
         for spec in cn:
             resolved = cfg.resolve_collector_source(spec)
             self.assertIsNotNone(resolved, f"{spec.id} source should resolve inside Monorepo")
@@ -1970,6 +1970,257 @@ class TestPhase6WindowsHardening(unittest.TestCase):
             inv = build_invocation(cfg, xhs, resolved, "sync")
         self.assertEqual(inv.env.get("ZHIPU_API_KEY"), "zhipu-test")
         self.assertEqual(inv.env.get("GLM_API_KEY"), "glm-test")
+
+
+class TestV041AuditFixes(unittest.TestCase):
+    def test_versions_consistent_across_root_and_plugins(self):
+        import hub
+        import tomllib
+
+        root_toml = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(hub.__version__, root_toml["project"]["version"])
+        self.assertEqual(hub.__version__, "0.4.1")
+
+        for cid in ("wechat", "zhihu", "xhs"):
+            cdir = REPO_ROOT / "collectors" / "cn" / cid
+            ctoml = tomllib.loads((cdir / "pyproject.toml").read_text(encoding="utf-8"))
+            cplugin = json.loads((cdir / "plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(cplugin["version"], ctoml["project"]["version"], f"{cid} plugin.json 版本需与 pyproject.toml 一致")
+
+    def test_redaction_quoted_tokens_nested_lists_and_extra_paths(self):
+        sample = (
+            'api_key="raw_secret_abc" {\'access_secret\': \'raw_secret_xyz\'} '
+            'Authorization: Token ghp_1234567890abcdef '
+            'D:\\OneDrive\\90-自动运行\\01-采集产物\\xhs'
+        )
+        masked = redact_text(sample, extra_paths=[r"D:\OneDrive\90-自动运行"])
+        self.assertNotIn("raw_secret_abc", masked)
+        self.assertNotIn("raw_secret_xyz", masked)
+        self.assertNotIn("ghp_1234567890abcdef", masked)
+        self.assertNotIn("OneDrive", masked)
+        self.assertEqual(redact_text("Basic authentication failed"), "Basic authentication failed")
+
+        nested = redact_value({"tokens": ["tok_a", "tok_b"], "cookies": [{"sid": "raw_cookie"}]})
+        self.assertEqual(nested["tokens"], ["[REDACTED]", "[REDACTED]"])
+        self.assertEqual(nested["cookies"], [{"sid": "[REDACTED]"}])
+
+    def test_vpn_gate_blocks_non_https_and_private_ips(self):
+        called = []
+
+        def fake_fetch(url: str, timeout: float):
+            called.append(url)
+            return 200, json.dumps({"country_code": "US", "ip": "1.2.3.4"})
+
+        for bad_url in ("file:///etc/passwd", "http://api.ip.sb/geoip", "https://127.0.0.1/geoip", "https://169.254.169.254/latest"):
+            res = check_vpn_gate(
+                probe_urls=[bad_url],
+                connectivity_check_urls=["https://www.youtube.com/generate_204"],
+                fetch_fn=fake_fetch,
+            )
+            self.assertFalse(res.ok)
+            self.assertEqual(res.exit_code, 11)
+        self.assertEqual(called, [])
+
+    def test_catalog_wechat_angle_brackets_and_manifest_integrity_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            wechat_art = deliverable / "01-采集产物" / "公众号" / "文章类"
+            wechat_assets = deliverable / "01-采集产物" / "公众号" / "assets" / "images" / "w1"
+            wechat_art.mkdir(parents=True, exist_ok=True)
+            wechat_assets.mkdir(parents=True, exist_ok=True)
+            (wechat_assets / "1.png").write_bytes(b"png")
+            (wechat_art / "2026-12-18_微信图文.md").write_text(
+                "# 微信图文测试\n\n"
+                "![远程图](<https://mmbiz.qpic.cn/mmbiz_png/abc/0?wx_fmt=png>)\n"
+                "![本地图](<../assets/images/w1/1.png>)\n"
+                + ("正文内容" * 40),
+                encoding="utf-8",
+            )
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(tmp_path / "state"),
+            )
+            wechat = next(c for c in cfg.collectors if c.id == "wechat")
+            scan_platform_catalog(cfg, wechat)
+            merged_ok = merge_unified_catalog(cfg)
+            self.assertEqual(merged_ok["total_items"], 1)
+            unified_item = json.loads(
+                (deliverable / merged_ok["unified_rel_path"]).read_text(encoding="utf-8").splitlines()[0]
+            )
+            self.assertEqual(unified_item["assets"]["media"], ["01-采集产物/公众号/assets/images/w1/1.png"])
+            self.assertEqual(unified_item["assets"]["cover"], "01-采集产物/公众号/assets/images/w1/1.png")
+
+            # 模拟 OneDrive 半同步截断分片（sha256 与条数不符），应回退保留历史 unified_catalog 条目并发出告警
+            shard_path = deliverable / "02-运行摘要" / "内容采集" / "catalog" / "shards" / "win-cn" / "wechat.jsonl"
+            shard_path.write_text("", encoding="utf-8")
+            merged_torn = merge_unified_catalog(cfg)
+            self.assertEqual(merged_torn["total_items"], 1)
+            self.assertTrue(merged_torn["shard_warnings"])
+
+    def test_adapters_reconcile_exit_and_zhihu_error_categories_and_xhs_drain(self):
+        cfg = load_hub_config(repo_root=REPO_ROOT, node_id_override="win-cn")
+        wechat = next(c for c in cfg.collectors if c.id == "wechat")
+        zhihu = next(c for c in cfg.collectors if c.id == "zhihu")
+        xhs = next(c for c in cfg.collectors if c.id == "xhs")
+        generic = _make_spec("youtube", "generic_v2")
+
+        # exit_code=0 与失败 status 不允许共存
+        res_bad_zero = normalize_output(generic, "sync", 0, json.dumps({"status": "auth_required", "exit_code": 0}), "")
+        self.assertEqual(res_bad_zero.exit_code, 10)
+        res_wechat_zero = normalize_output(wechat, "sync", 0, json.dumps({"status": "blocked", "code": "BLOCKED"}), "")
+        self.assertEqual(res_wechat_zero.exit_code, 30)
+
+        # wechat auth 无订阅源禁止假绿；zhihu doctor 未配密钥禁止假绿
+        res_wechat_auth = normalize_output(wechat, "auth", 0, json.dumps({"status": "ok", "metrics": {"sources_enabled": 0}}), "")
+        self.assertEqual(res_wechat_auth.exit_code, 50)
+        res_zh_doc = normalize_output(zhihu, "doctor", 0, json.dumps({"ok": True, "secret_configured": False}), "")
+        self.assertEqual(res_zh_doc.exit_code, 50)
+
+        # zhihu rc=3 按 error_category 区分 20 / 53 / 10
+        res_zh_rl = normalize_output(zhihu, "sync", 3, json.dumps({"ok": False, "error": "rate", "error_category": "rate_limit", "api_code": 30001}), "")
+        self.assertEqual((res_zh_rl.exit_code, res_zh_rl.status), (20, "rate_limited"))
+        res_zh_prov = normalize_output(zhihu, "sync", 3, json.dumps({"ok": False, "error": "503", "error_category": "provider", "http_status": 503}), "")
+        self.assertEqual((res_zh_prov.exit_code, res_zh_prov.status), (53, "provider_error"))
+
+        # xhs drain 构造与指标映射
+        inv = build_invocation(cfg, xhs, cfg.resolve_collector_source(xhs), "drain", stale_minutes=45)
+        self.assertIn("fallback-api", inv.command)
+        self.assertIn("--include-failed", inv.command)
+        self.assertIn("45", inv.command)
+        res_drain = normalize_output(
+            xhs,
+            "drain",
+            0,
+            json.dumps({"exit_code": 0, "code": "OK", "metrics": {"processed": 2, "succeeded": 2, "failed": 0, "api_calls": 2}}),
+            "",
+        )
+        self.assertEqual((res_drain.status, res_drain.metrics["updated"], res_drain.metrics["quota_used"]), ("ok", 2, 2))
+
+    def test_drain_pipeline_and_aggregator_lock_busy_guard_and_fold_planned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            deliverable = tmp_path / "90-自动运行"
+            state_dir = tmp_path / "state"
+            xhs_dir = deliverable / "01-采集产物" / "小红书" / "图文类"
+            xhs_dir.mkdir(parents=True, exist_ok=True)
+            cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="win-cn",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(state_dir),
+            )
+
+            # 先写一个 sync 的当日幂等锁，验证 drain 不会被当日 sync 锁阻塞且能刷新 catalog
+            def fake_drain(cmd, **kwargs):
+                (xhs_dir / "2026-12-18_兜底成稿.md").write_text("---\nuid: xhs:drain1\ntitle: 兜底成稿\n---\n正文\n", encoding="utf-8")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"exit_code": 0, "code": "OK", "metrics": {"processed": 1, "succeeded": 1, "failed": 0, "api_calls": 1}}),
+                    stderr="",
+                )
+
+            drain_res = run_node_pipeline(cfg, action="drain", platforms=["xhs"], skip_jitter=True, subprocess_run=fake_drain)
+            self.assertEqual(drain_res["exit_code"], 0)
+            self.assertEqual(len(drain_res["catalog"]), 1)
+            self.assertEqual(drain_res["catalog"][0]["indexed_items"], 1)
+
+            # 同一天再写一条红灯失败后跟一条 lock_busy，aggregator 必须保持红灯而不被 lock_busy 洗白
+            runs_file = deliverable / "02-运行摘要" / "内容采集" / "ops" / "runs" / "win-cn" / "2026-12.jsonl"
+            runs_file.parent.mkdir(parents=True, exist_ok=True)
+            with runs_file.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "schema_version": "ops-run/v1",
+                            "run_id": "r_red",
+                            "node_id": "win-cn",
+                            "platform": "wechat",
+                            "region": "cn",
+                            "action": "sync",
+                            "dry_run": False,
+                            "started_at": "2026-12-18T01:30:00+00:00",
+                            "finished_at": "2026-12-18T01:31:00+00:00",
+                            "duration_sec": 1.0,
+                            "status": "auth_required",
+                            "exit_code": 10,
+                            "message": "auth expired",
+                            "action_required": "请重登微信",
+                            "error_bundle_rel_path": None,
+                            "metrics": {},
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "schema_version": "ops-run/v1",
+                            "run_id": "r_busy",
+                            "node_id": "win-cn",
+                            "platform": "wechat",
+                            "region": "cn",
+                            "action": "sync",
+                            "dry_run": False,
+                            "started_at": "2026-12-18T01:35:00+00:00",
+                            "finished_at": "2026-12-18T01:35:01+00:00",
+                            "duration_sec": 0.1,
+                            "status": "lock_busy",
+                            "exit_code": 12,
+                            "message": "busy",
+                            "action_required": None,
+                            "error_bundle_rel_path": None,
+                            "metrics": {},
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            mac_cfg = load_hub_config(
+                repo_root=REPO_ROOT,
+                node_id_override="mac-intl",
+                deliverable_root_override=str(deliverable),
+                state_root_override=str(tmp_path / "mac_state"),
+            )
+            agg = aggregate_all(
+                mac_cfg,
+                write_weekly=True,
+                now=datetime(2026, 12, 18, 12, 0, tzinfo=resolve_tz("Asia/Shanghai")),
+            )
+            snap = json.loads((deliverable / agg["snapshot_rel_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(snap["platforms"]["wechat"]["health"], "red")
+            daily_md = (deliverable / agg["daily_report_rel_path"]).read_text(encoding="utf-8")
+            self.assertIn("已启用平台采集状态总览", daily_md)
+            self.assertIn("7 个规划中平台尚未启用，已默认折叠", daily_md)
+            self.assertNotIn("`youtube`", daily_md)
+
+    def test_deploy_scripts_drain_integration_and_syntax(self):
+        run_ps1 = (REPO_ROOT / "deploy" / "windows" / "run_win_cn.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn('"--action", "drain"', run_ps1)
+        self.assertIn("win-cn_${SafeActionTag}_${Today}.log", run_ps1)
+        self.assertNotIn("-m\", \"xhs_collector\"", run_ps1)
+
+        reg_ps1 = (REPO_ROOT / "deploy" / "windows" / "register_task.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("[switch]$Uninstall", reg_ps1)
+        self.assertIn("Unregister-ScheduledTask", reg_ps1)
+
+        proc = subprocess.run(
+            [
+                "bash",
+                "-n",
+                str(REPO_ROOT / "deploy" / "macos" / "install_launchd.sh"),
+                str(REPO_ROOT / "deploy" / "macos" / "run_mac_intl.sh"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

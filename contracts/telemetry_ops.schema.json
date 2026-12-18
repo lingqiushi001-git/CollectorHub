@@ -58,7 +58,7 @@
         "node_id": { "$ref": "#/$defs/node_id" },
         "platform": { "type": "string", "minLength": 1 },
         "region": { "type": "string", "enum": ["cn", "intl"] },
-        "action": { "type": "string", "enum": ["doctor", "auth", "sync", "report", "vpn_gate"] },
+        "action": { "type": "string", "enum": ["doctor", "auth", "sync", "report", "drain", "vpn_gate"] },
         "dry_run": { "type": "boolean" },
         "started_at": { "type": "string", "format": "date-time" },
         "finished_at": { "type": "string", "format": "date-time" },
@@ -106,6 +106,8 @@
         "git_branch": { "type": "string" },
         "git_commit": { "type": "string" },
         "git_tag": { "type": ["string", "null"] },
+        "expected_branch": { "type": ["string", "null"] },
+        "branch_mismatch": { "type": "boolean" },
         "deliverable_root_writable": { "type": "boolean" },
         "vpn_gate_last": { "type": ["object", "null"] },
         "collectors": {
@@ -114,10 +116,12 @@
             "type": "object",
             "properties": {
               "enabled": { "type": "boolean" },
+              "status": { "type": "string" },
               "source_found": { "type": "boolean" },
               "venv_found": { "type": "boolean" },
               "deliverable_dir_exists": { "type": "boolean" },
-              "last_doctor_status": { "type": ["string", "null"] }
+              "last_doctor_status": { "type": ["string", "null"] },
+              "last_doctor_at": { "type": ["string", "null"] }
             }
           }
         }
@@ -145,6 +149,8 @@
         "exit_code": { "type": "integer" },
         "status": { "$ref": "#/$defs/status_enum" },
         "command_redacted": { "type": "array", "items": { "type": "string" } },
+        "stdout_truncated": { "type": "boolean" },
+        "stderr_truncated": { "type": "boolean" },
         "stdout_excerpt_redacted": { "type": "string" },
         "stderr_redacted": { "type": "string" }
       }

@@ -86,6 +86,7 @@ def _parser():
             export_cmd = queue.add_parser("export", parents=[common])
             export_cmd.add_argument("--limit", type=_positive)
             export_cmd.add_argument("--include-failed", action="store_true")
+            export_cmd.add_argument("--claim", action="store_true")
             commands[(verb, "export")] = export_cmd
 
             apply_cmd = queue.add_parser("apply", parents=[common])
@@ -98,6 +99,7 @@ def _parser():
             fallback_cmd.add_argument("--stale-minutes", type=_non_negative, default=60)
             fallback_cmd.add_argument("--limit", type=_positive)
             fallback_cmd.add_argument("--include-failed", action="store_true")
+            fallback_cmd.add_argument("--max-attempts", type=_positive, default=3)
             commands[(verb, "fallback-api")] = fallback_cmd
     return parser, commands
 
@@ -107,7 +109,7 @@ def _help_target(argv, parser, commands):
         "--config", "--profile", "--output-dir", "--timezone", "--layout", "--video-dir", "--image-dir",
         "--ledger-md", "--ledger-xlsx", "--browser-channel", "--browser-executable", "--mode",
         "--safety-min-ratio", "--max-pages", "--run-id", "--max-notes", "--max-calls", "--what", "--note-id",
-        "--limit", "--input", "--stale-minutes",
+        "--limit", "--input", "--stale-minutes", "--max-attempts",
     }
     tokens = []
     args = iter(argv)
@@ -416,7 +418,7 @@ def _read_queue_payload(args):
         try:
             with open(args.input, "r", encoding="utf-8-sig") as stream:
                 raw = stream.read(max_bytes + 1)
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             raise CollectorError(Code.CONFIG_INVALID, "QUEUE_INPUT_UNREADABLE") from None
     if len(raw) > max_bytes:
         raise CollectorError(Code.CONFIG_INVALID, "QUEUE_PAYLOAD_TOO_LARGE")
@@ -440,6 +442,19 @@ def _read_queue_payload(args):
 
 def _queue(args, config, result, summary_provider):
     if args.action == "export":
+        claim = bool(getattr(args, "claim", False))
+        if claim:
+            with _output_database(config) as conn:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version < 5:
+                    result["metrics"] = {"count": 0, "tasks": []}
+                    return
+                result["metrics"] = QueueService(config, conn).export_tasks(
+                    limit=getattr(args, "limit", None),
+                    include_failed=getattr(args, "include_failed", False),
+                    claim=True,
+                )
+            return
         with database(config.paths.db, readonly=True) as conn:
             if conn is None:
                 result["metrics"] = {"count": 0, "tasks": []}
@@ -465,6 +480,7 @@ def _queue(args, config, result, summary_provider):
                 stale_minutes=args.stale_minutes,
                 limit=getattr(args, "limit", None),
                 include_failed=getattr(args, "include_failed", False),
+                max_attempts=getattr(args, "max_attempts", 3),
             )
         return
 
@@ -553,8 +569,14 @@ def main(argv=None, *, fetcher_factory=browser_session, dian_factory=DianDianPro
                 config.values["llm"]["api_key_env"] if config is not None
                 else os.environ.get("XHS_LLM_API_KEY_ENV", "XHS_LLM_API_KEY")
             )
+            video_credential_var = (
+                config.values["llm"].get("video_api_key_env") if config is not None
+                else os.environ.get("XHS_LLM_VIDEO_API_KEY_ENV", "")
+            )
             private_values = (
-                os.environ.get(credential_var), os.environ.get("XHS_HOME"),
+                os.environ.get(credential_var),
+                os.environ.get(video_credential_var) if video_credential_var else None,
+                os.environ.get("XHS_HOME"),
                 str(config.paths.home) if config is not None else None,
             )
             for value in private_values:

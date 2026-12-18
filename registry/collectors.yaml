@@ -58,7 +58,7 @@ collectors:
     display_name: "小红书"
     node: "win-cn"
     region: "cn"
-    order: 30
+    order: 5
     enabled: true
     status: "active"
     adapter: "xhs"
